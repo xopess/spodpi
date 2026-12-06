@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Spodpi
+Comment=Seçili servislerin ağ erişimini yönet
+Exec=spodpi-gui
+Icon=io.github.spodpi.Spodpi
+Terminal=false
+Categories=Network;
+Keywords=DPI;DNS;Discord;Ağ;Network;
+StartupNotify=true

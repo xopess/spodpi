@@ -1,0 +1,25 @@
+#!/usr/bin/python3
+import socket
+import struct
+import sys
+import time
+
+if any(arg.startswith("--qnum=") for arg in sys.argv):
+    queue = next(int(arg.split("=")[1]) for arg in sys.argv if arg.startswith("--qnum="))
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) as netlink:
+        netlink.bind((0, 0))
+        data = struct.pack("!BBH", socket.AF_UNSPEC, 0, queue)
+        data += struct.pack("=HH", 8, 1) + struct.pack("!BBH", 1, 0, 0)
+        netlink.sendto(struct.pack("=IHHII", 16 + len(data), 3 << 8 | 2, 5, 1, 0) + data, (0, 0))
+        if struct.unpack_from("=i", netlink.recv(4096), 16)[0]:
+            sys.exit("NFQUEUE fixture could not bind")
+        while True:
+            time.sleep(10)
+else:
+    port = int(sys.argv[sys.argv.index("--port") + 1])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        while True:
+            client, _ = listener.accept()
+            client.close()

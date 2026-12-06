@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop spodpi-boot.service
+    systemctl stop spodpi-daemon.service
+fi

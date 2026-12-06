@@ -1,0 +1,50 @@
+[package]
+name = "spodpi-gui"
+description = "GTK desktop interface for selected-domain networking on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spodpi-core.workspace = true
+spodpi-updater.workspace = true
+anyhow.workspace = true
+adw = { package = "libadwaita", version = "0.9" }
+fluent-bundle = "0.16"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+
+[package.metadata.deb]
+name = "spodpi"
+maintainer = "Spodpi contributors <maintainers@spodpi.invalid>"
+section = "net"
+priority = "optional"
+depends = "$auto, libgtk-4-1 (>= 4.0), libadwaita-1-0 (>= 1.0), systemd, dbus, polkitd | policykit-1, nftables, iproute2, ca-certificates"
+recommends = "wireguard-tools, systemd-resolved"
+maintainer-scripts = "../../packaging/deb"
+license-file = "../../LICENSE"
+assets = [
+    ["target/release/spodpi-gui", "usr/bin/", "755"],
+    ["target/release/spodpi-daemon", "usr/lib/spodpi/spodpi-daemon", "755"],
+    ["../../packaging/systemd/spodpi-daemon.service", "usr/lib/systemd/system/", "644"],
+    ["../../packaging/systemd/spodpi-boot.service", "usr/lib/systemd/system/", "644"],
+    { dest = "usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service", link_name = "../spodpi-boot.service" },
+    ["../../packaging/systemd/spodpi.conf", "usr/lib/sysusers.d/", "644"],
+    ["../../packaging/dbus/io.github.spodpi.Spodpi.conf", "usr/share/dbus-1/system.d/", "644"],
+    ["../../packaging/dbus/io.github.spodpi.Spodpi.service", "usr/share/dbus-1/system-services/", "644"],
+    ["../../packaging/polkit/io.github.spodpi.Spodpi.policy", "usr/share/polkit-1/actions/", "644"],
+    ["../../packaging/io.github.spodpi.Spodpi.desktop", "usr/share/applications/", "644"],
+    ["../../assets/io.github.spodpi.Spodpi.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../../README.md", "usr/share/doc/spodpi/README.md", "644"],
+    ["../../THIRD_PARTY_NOTICES.txt", "usr/share/doc/spodpi/THIRD_PARTY_NOTICES.txt", "644"],
+]
+
+[package.metadata.deb.variants.glibc-239]
+depends = "libc6 (>= 2.39), libgcc-s1, libgtk-4-1 (>= 4.0), libadwaita-1-0 (>= 1.0), systemd, dbus, polkitd | policykit-1, nftables, iproute2, ca-certificates"

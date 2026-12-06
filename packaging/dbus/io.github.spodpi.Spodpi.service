@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.spodpi.Spodpi
+Exec=/usr/bin/false
+User=root
+SystemdService=spodpi-daemon.service

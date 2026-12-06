@@ -1,0 +1,707 @@
+use crate::{
+    engines::{EngineConfig, RunningEngine, Scope},
+    network::{dns::Dns, wireguard::WireGuard},
+    process, strategy,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use spodpi_core::{
+    config::{DnsMode, MAX_REQUEST_BYTES, Profile},
+    ipc::{LogEntry, MANAGE_ACTION, PROTOCOL_VERSION, Status},
+    profiles::Catalog,
+};
+use spodpi_updater::{
+    data::{SignedCatalog, Store},
+    releases::UpdateConfig,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
+use zbus::{Variant, fdo, names::OwnedUniqueName};
+
+#[derive(Clone)]
+pub struct Control {
+    data: Arc<Mutex<State>>,
+}
+
+struct Client {
+    name: OwnedUniqueName,
+    uid: u32,
+}
+
+struct State {
+    active: Option<Active>,
+    job: Option<Job>,
+    catalog: Catalog,
+    logs: VecDeque<(u32, LogEntry)>,
+    errors: HashMap<u32, String>,
+    recommendations: HashMap<u32, spodpi_core::config::Strategy>,
+    account: (u32, u32),
+}
+
+struct Job {
+    owner: Client,
+    cancel: watch::Sender<bool>,
+    progress: watch::Receiver<strategy::Progress>,
+    task: JoinHandle<()>,
+}
+
+struct Active {
+    owner_uid: u32,
+    engine: RunningEngine,
+    dns: Option<Dns>,
+    wireguard: Option<WireGuard>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BootProfile {
+    uid: u32,
+    profile: Profile,
+}
+
+impl Active {
+    async fn stop(mut self) -> Result<()> {
+        let engine_result = self.engine.stop().await;
+        let wireguard_result = match self.wireguard.take() {
+            Some(wireguard) => wireguard.stop().await,
+            None => Ok(()),
+        };
+        let dns_result = match self.dns.as_mut() {
+            Some(dns) => dns.stop().await,
+            None => Ok(()),
+        };
+        engine_result.and(wireguard_result).and(dns_result)
+    }
+}
+
+impl State {
+    fn record(&mut self, uid: u32, message: impl Into<String>) {
+        let message = message.into();
+        tracing::info!(uid, %message);
+        self.logs.push_back((
+            uid,
+            LogEntry {
+                time_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                message,
+            },
+        ));
+        if self.logs.len() > 150 {
+            self.logs.pop_front();
+        }
+    }
+
+    fn error(&mut self, uid: u32, error: &anyhow::Error) {
+        self.errors.insert(uid, error.to_string());
+        self.record(uid, format!("Hata · {error:#}"));
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        if let Some(active) = self.active.take() {
+            let uid = active.owner_uid;
+            if let Err(error) = active.stop().await {
+                self.error(uid, &error);
+                return Err(error);
+            }
+            self.record(uid, "Ağ profili durduruldu");
+        }
+        Ok(())
+    }
+
+    async fn reap_job(&mut self) {
+        if !self.job.as_ref().is_some_and(|job| job.task.is_finished()) {
+            return;
+        }
+        let mut job = self.job.take().expect("finished job exists");
+        let uid = job.owner.uid;
+        if let Err(error) = (&mut job.task).await {
+            self.error(uid, &error.into());
+            return;
+        }
+        let progress = job.progress.borrow().clone();
+        for measurement in &progress.measurements {
+            self.record(uid, measurement);
+        }
+        if *job.cancel.borrow() {
+            self.record(uid, "Strateji araması iptal edildi");
+        } else if let Some(error) = progress.error {
+            self.error(uid, &anyhow::anyhow!(error));
+        } else if let Some(strategy) = progress.recommendation {
+            self.recommendations.insert(uid, strategy);
+            self.record(uid, "Daha iyi bir strateji bulundu");
+        } else {
+            self.record(uid, "Temel ölçümü iyileştiren bir strateji bulunamadı");
+        }
+    }
+    async fn activate(&mut self, bus: &zbus::Connection, uid: u32, profile: Profile) -> Result<()> {
+        self.reap_job().await;
+        ensure!(self.job.is_none(), "Strateji araması sürüyor");
+        ensure!(
+            self.active
+                .as_ref()
+                .is_none_or(|current| current.owner_uid == uid),
+            "Ağ profili başka bir kullanıcının denetiminde"
+        );
+        let domains = profile.selected_domains(&self.catalog)?;
+        ensure!(
+            !(profile.wireguard
+                && profile.engine == spodpi_core::config::EngineKind::Zapret
+                && crate::network::iptables::configured()?),
+            "WireGuard ile ağ ad alanı yedeği birlikte kullanılamaz"
+        );
+        self.stop().await?;
+        let mut dns = None;
+        let mut wireguard = None;
+        let result = async {
+            if profile.dns != DnsMode::Off {
+                dns = Some(Dns::start(bus, profile.dns, profile.dns_provider, &domains).await?);
+            }
+            if profile.wireguard {
+                wireguard = Some(WireGuard::start(&domains).await?);
+            }
+            RunningEngine::start(
+                profile.engine,
+                EngineConfig {
+                    domains: &domains,
+                    strategy: profile.strategy,
+                    scope: Scope::Host,
+                    account: self.account,
+                },
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(engine) => {
+                self.active = Some(Active {
+                    owner_uid: uid,
+                    engine,
+                    dns,
+                    wireguard,
+                });
+                self.errors.remove(&uid);
+                self.record(uid, "Ağ profili etkinleştirildi");
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(wireguard) = wireguard {
+                    let _ = wireguard.stop().await;
+                }
+                if let Some(mut dns) = dns {
+                    let _ = dns.stop().await;
+                }
+                self.error(uid, &error);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Control {
+    pub fn new(account: (u32, u32)) -> Self {
+        let catalog = match load_catalog() {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::error!(%error, "İmzalı katalog okunamadı, yerleşik katalog kullanılıyor");
+                Catalog::built_in()
+            }
+        };
+        Self {
+            data: Arc::new(Mutex::new(State {
+                active: None,
+                job: None,
+                catalog,
+                logs: VecDeque::new(),
+                errors: HashMap::new(),
+                recommendations: HashMap::new(),
+                account,
+            })),
+        }
+    }
+
+    pub async fn tick(&self, connection: &zbus::Connection) -> Result<()> {
+        let bus = fdo::DBusProxy::new(connection).await?;
+        let mut state = self.data.lock().await;
+        state.reap_job().await;
+        if let Some(job) = &state.job
+            && !bus.name_has_owner(job.owner.name.as_ref().into()).await?
+        {
+            job.cancel.send_replace(true);
+        }
+        if let Some(active) = &mut state.active
+            && !active.engine.status().is_ok_and(|status| status.running)
+        {
+            let uid = active.owner_uid;
+            state.stop().await?;
+            state.error(uid, &anyhow::anyhow!("Motor beklenmedik biçimde durdu"));
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut state = self.data.lock().await;
+        if let Some(job) = state.job.take() {
+            job.cancel.send_replace(true);
+            let _ = job.task.await;
+        }
+        state.stop().await
+    }
+}
+
+#[zbus::interface(name = "io.github.spodpi.Spodpi1")]
+impl Control {
+    fn protocol_version(&self) -> u32 {
+        PROTOCOL_VERSION
+    }
+
+    async fn status(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<String> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let dns_environment = crate::network::dns::environment(bus)
+            .await
+            .unwrap_or_default();
+        let mut state = self.data.lock().await;
+        state.reap_job().await;
+        let mut status = Status {
+            autostart: read_autostart(client.uid).map_err(failed)?.is_some(),
+            boot_autostart: Some(boot_profile_path().try_exists().map_err(failed)?),
+            active: state.active.is_some(),
+            last_error: state.errors.get(&client.uid).cloned(),
+            recommendation: state.recommendations.get(&client.uid).copied(),
+            dns_environment,
+            ..Status::default()
+        };
+        if let Some(active) = state.active.as_mut() {
+            status.can_stop = active.owner_uid == client.uid;
+            status.dns_active = active.dns.is_some();
+            status.wireguard_active = active.wireguard.is_some();
+            if status.can_stop {
+                status.proxy_port = active.engine.status().map_err(failed)?.proxy_port;
+            }
+        }
+        if let Some(job) = &state.job
+            && job.owner.name == client.name
+        {
+            let progress = job.progress.borrow();
+            status.testing = !progress.done;
+            status.tested = progress.tested;
+            status.candidate_count = progress.count;
+        }
+        serde_json::to_string(&status).map_err(failed)
+    }
+
+    async fn start(
+        &self,
+        json: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let profile = Profile::from_request(json).map_err(failed)?;
+        let client = authorized_client(bus, &header).await?;
+        self.data
+            .lock()
+            .await
+            .activate(bus, client.uid, profile)
+            .await
+            .map_err(failed)
+    }
+
+    async fn stop(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let mut state = self.data.lock().await;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.owner_uid != client.uid)
+        {
+            return Err(fdo::Error::AccessDenied(
+                "Ağ profili başka bir kullanıcı için etkin".into(),
+            ));
+        }
+        state.stop().await.map_err(failed)
+    }
+
+    async fn restore_dns(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let mut state = self.data.lock().await;
+        if let Some(active) = state.active.as_mut() {
+            if active.owner_uid != client.uid {
+                return Err(fdo::Error::AccessDenied(
+                    "DNS başka bir kullanıcı için etkin".into(),
+                ));
+            }
+            if let Some(dns) = active.dns.as_mut() {
+                dns.stop().await.map_err(failed)?;
+                active.dns = None;
+                state.record(client.uid, "Önceki DNS ayarlarına dönüldü");
+            }
+        }
+        Ok(())
+    }
+
+    async fn find_strategy(
+        &self,
+        json: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let profile = Profile::from_request(json).map_err(failed)?;
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        state.reap_job().await;
+        if state.job.is_some() {
+            return Err(fdo::Error::Failed("Strateji araması zaten sürüyor".into()));
+        }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| matches!(active.engine, RunningEngine::Isolated(_)))
+        {
+            return Err(fdo::Error::Failed(
+                "Ağ ad alanı yedeğinde strateji aramadan önce etkin profili durdurun".into(),
+            ));
+        }
+        profile.selected_domains(&state.catalog).map_err(failed)?;
+        let (cancel, cancel_receiver) = watch::channel(false);
+        let (progress_sender, progress) = watch::channel(strategy::Progress::default());
+        let task = tokio::spawn(strategy::run(
+            profile,
+            state.catalog.clone(),
+            progress_sender,
+            cancel_receiver,
+            state.account,
+        ));
+        state.errors.remove(&client.uid);
+        state.recommendations.remove(&client.uid);
+        state.record(client.uid, "Strateji araması başladı");
+        state.job = Some(Job {
+            owner: client,
+            cancel,
+            progress,
+            task,
+        });
+        Ok(())
+    }
+
+    async fn cancel_strategy(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let state = self.data.lock().await;
+        if let Some(job) = &state.job
+            && job.owner.name == client.name
+        {
+            job.cancel.send_replace(true);
+        }
+        Ok(())
+    }
+
+    async fn set_autostart(
+        &self,
+        enabled: bool,
+        json: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authorized_client(bus, &header).await?;
+        let state = self.data.lock().await;
+        let path = autostart_path(client.uid);
+        if enabled {
+            let profile = Profile::from_request(json).map_err(failed)?;
+            profile.selected_domains(&state.catalog).map_err(failed)?;
+            let toml = toml::to_string(&profile).map_err(failed)?;
+            process::atomic_write(&path, toml.as_bytes(), 0o600).map_err(failed)?;
+        } else if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(failed(error));
+        }
+        Ok(())
+    }
+
+    async fn start_saved(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let mut state = self.data.lock().await;
+        // The root-owned file can only be created by an authorization for this UID.
+        if !boot_profile_path().try_exists().map_err(failed)?
+            && state.active.is_none()
+            && let Some(profile) = read_autostart(client.uid).map_err(failed)?
+        {
+            state
+                .activate(bus, client.uid, profile)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    async fn set_boot_profile(
+        &self,
+        enabled: bool,
+        json: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        let path = boot_profile_path();
+        if enabled {
+            let profile = Profile::from_request(json).map_err(failed)?;
+            profile.selected_domains(&state.catalog).map_err(failed)?;
+            let boot = BootProfile {
+                uid: client.uid,
+                profile,
+            };
+            let bytes = serde_json::to_vec(&boot).map_err(failed)?;
+            process::atomic_write(&path, &bytes, 0o600).map_err(failed)?;
+            state.record(client.uid, "Sistem açılışı için ağ profili kaydedildi");
+        } else {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(failed(error));
+            }
+            state.record(client.uid, "Sistem açılışında otomatik başlatma kapatıldı");
+        }
+        Ok(())
+    }
+
+    async fn start_at_boot(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        if client.uid != 0 {
+            return Err(fdo::Error::AccessDenied(
+                "Sistem açılışı root gerektirir".into(),
+            ));
+        }
+        let mut state = self.data.lock().await;
+        let path = boot_profile_path();
+        if state.active.is_none() && path.try_exists().map_err(failed)? {
+            process::ensure_root_file(&path).map_err(failed)?;
+            let mut data = Vec::new();
+            const MAX_BOOT_BYTES: usize = MAX_REQUEST_BYTES + 64;
+            std::fs::File::open(&path)
+                .map_err(failed)?
+                .take((MAX_BOOT_BYTES + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(failed)?;
+            if data.len() > MAX_BOOT_BYTES {
+                return Err(failed("Açılış profili dosyası çok büyük"));
+            }
+            let boot: BootProfile = serde_json::from_slice(&data).map_err(failed)?;
+            state
+                .activate(bus, boot.uid, boot.profile)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    async fn logs(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<String> {
+        let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let state = self.data.lock().await;
+        let logs: Vec<_> = state
+            .logs
+            .iter()
+            .filter(|(uid, _)| *uid == client.uid)
+            .map(|(_, log)| log)
+            .collect();
+        serde_json::to_string(&logs).map_err(failed)
+    }
+
+    async fn catalog(&self) -> fdo::Result<String> {
+        let state = self.data.lock().await;
+        serde_json::to_string(&state.catalog).map_err(failed)
+    }
+
+    fn engines(&self) -> fdo::Result<Vec<(String, String)>> {
+        Ok(process::installed_pins().unwrap_or_default())
+    }
+
+    async fn install_catalog(
+        &self,
+        document: String,
+        signature: Vec<u8>,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        if document.len() > spodpi_updater::data::MAX_BYTES || signature.len() != 64 {
+            return Err(fdo::Error::InvalidArgs(
+                "Profil paketi boyutu geçersiz".into(),
+            ));
+        }
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        let config = update_config().map_err(failed)?;
+        let key = config.key().map_err(failed)?;
+        let mut store = load_store(&config).map_err(failed)?;
+        let catalog = store
+            .install(
+                SignedCatalog {
+                    document,
+                    signature,
+                },
+                &key,
+            )
+            .map_err(failed)?;
+        save_store(&store).map_err(failed)?;
+        state.record(
+            client.uid,
+            format!("İmzalı profil paketi yüklendi · {}", catalog.version),
+        );
+        state.catalog = catalog;
+        Ok(())
+    }
+
+    async fn rollback_catalog(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        let config = update_config().map_err(failed)?;
+        let mut store = load_store(&config).map_err(failed)?;
+        let catalog = store
+            .rollback(&config.key().map_err(failed)?)
+            .map_err(failed)?;
+        save_store(&store).map_err(failed)?;
+        state.record(
+            client.uid,
+            format!("Önceki profil paketi etkin · {}", catalog.version),
+        );
+        state.catalog = catalog;
+        Ok(())
+    }
+}
+
+fn update_config() -> Result<UpdateConfig> {
+    UpdateConfig::load()?.context("Güncelleme güven yapılandırması eksik")
+}
+
+fn load_store(config: &UpdateConfig) -> Result<Store> {
+    let path = Path::new(process::STATE).join("catalog.json");
+    if !path.try_exists()? {
+        return Ok(Store::default());
+    }
+    process::ensure_root_file(&path)?;
+    Store::load(&std::fs::read(path)?, &config.key()?)
+}
+
+fn load_catalog() -> Result<Catalog> {
+    let Some(config) = UpdateConfig::load()? else {
+        return Ok(Catalog::built_in());
+    };
+    load_store(&config)?.catalog(&config.key()?)
+}
+
+fn save_store(store: &Store) -> Result<()> {
+    let path = Path::new(process::STATE).join("catalog.json");
+    process::atomic_write(&path, &serde_json::to_vec(store)?, 0o600)
+}
+
+async fn authenticated_client(
+    bus: &zbus::Connection,
+    header: &zbus::message::Header<'_>,
+) -> Result<Client> {
+    let name = header.sender().context("D-Bus göndereni eksik")?.to_owned();
+    let proxy = fdo::DBusProxy::new(bus).await?;
+    let uid = proxy.get_connection_unix_user(name.clone().into()).await?;
+    Ok(Client {
+        name: name.into(),
+        uid,
+    })
+}
+
+async fn authorized_client(
+    bus: &zbus::Connection,
+    header: &zbus::message::Header<'_>,
+) -> fdo::Result<Client> {
+    let client = authenticated_client(bus, header).await.map_err(failed)?;
+    let subject = (
+        "system-bus-name",
+        HashMap::from([("name", Variant::from(client.name.as_str()))]),
+    );
+    let details = HashMap::<&str, &str>::new();
+    let polkit = zbus::Proxy::new(
+        bus,
+        "org.freedesktop.PolicyKit1",
+        "/org/freedesktop/PolicyKit1/Authority",
+        "org.freedesktop.PolicyKit1.Authority",
+    )
+    .await
+    .map_err(failed)?;
+    let (authorized, _, _): (bool, bool, HashMap<String, String>) = polkit
+        .call(
+            "CheckAuthorization",
+            &(subject, MANAGE_ACTION, details, 1u32, ""),
+        )
+        .await
+        .map_err(failed)?;
+    if !authorized {
+        return Err(fdo::Error::AccessDenied(
+            "Bu işlem için polkit yetkisi gerekli".into(),
+        ));
+    }
+    Ok(client)
+}
+
+fn failed(error: impl std::fmt::Display) -> fdo::Error {
+    fdo::Error::Failed(error.to_string())
+}
+
+fn autostart_path(uid: u32) -> PathBuf {
+    Path::new(process::STATE).join(format!("autostart-{uid}.toml"))
+}
+
+fn boot_profile_path() -> PathBuf {
+    Path::new(process::STATE).join("boot-profile.json")
+}
+
+fn read_autostart(uid: u32) -> Result<Option<Profile>> {
+    let path = autostart_path(uid);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    process::ensure_root_file(&path)?;
+    let mut config = String::new();
+    std::fs::File::open(path)?
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_to_string(&mut config)?;
+    Ok(Some(Profile::from_toml(&config)?))
+}

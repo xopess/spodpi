@@ -1,0 +1,36 @@
+schema = 1
+version = 1
+
+[services.discord]
+name = "Discord"
+domains = ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media"]
+probes = ["discord.com"]
+
+[services.roblox]
+name = "Roblox"
+domains = ["roblox.com", "rbxcdn.com", "roblox.net"]
+probes = ["www.roblox.com"]
+
+[isps.other]
+name = "Diğer"
+strategies = ["split", "disorder"]
+
+[isps.turk_telekom]
+name = "Türk Telekom"
+strategies = ["split", "disorder"]
+
+[isps.superonline]
+name = "Superonline"
+strategies = ["disorder", "split"]
+
+[isps.turknet]
+name = "TurkNet"
+strategies = ["split", "disorder"]
+
+[isps.vodafone]
+name = "Vodafone"
+strategies = ["split", "disorder"]
+
+[isps.turkcell]
+name = "Turkcell"
+strategies = ["disorder", "split"]

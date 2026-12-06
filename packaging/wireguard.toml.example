@@ -1,0 +1,8 @@
+# The provider supplies the public key, numeric endpoint, and addresses.
+# Store the client private key separately in /etc/spodpi/wireguard.key.
+# Omit the address line for a family the provider does not support.
+#
+# endpoint = "203.0.113.1:51820"
+# public_key = "<peer WireGuard public key>"
+# address_v4 = "10.64.0.2/32"
+# address_v6 = "fd00::2/128"

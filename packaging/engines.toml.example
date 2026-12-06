@@ -1,0 +1,10 @@
+# Install verified executables as root at /usr/lib/spodpi/engines.
+# Uncomment each installed motor and set the digest of the verified executable.
+#
+# [nfqws]
+# version = "v72.13"
+# sha256 = "<64 hexadecimal characters>"
+#
+# [ciadpi]
+# version = "v0.17.3"
+# sha256 = "<64 hexadecimal characters>"

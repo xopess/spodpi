@@ -1,0 +1,4 @@
+# Optional isolated iptables-nft backend using a routed spodpi-egress namespace.
+# Choose the private IPv4 address of its interface reachable from the host.
+#
+# proxy_address = "10.239.73.2"

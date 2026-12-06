@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if ! systemctl reload dbus.service; then
+        printf '%s\n' 'Spodpi: D-Bus ilkesi bir sonraki önyüklemede yeniden okunacak.' >&2
+    fi
+fi

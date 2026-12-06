@@ -1,0 +1,11 @@
+[Unit]
+Description=Start the saved Spodpi profile at boot
+After=dbus.service
+ConditionPathExists=/var/lib/spodpi/boot-profile.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=3min
+ExecStartPre=/usr/bin/systemctl start dbus.service network-online.target
+ExecStart=/usr/bin/busctl --system --timeout=30s call io.github.spodpi.Spodpi /io/github/spodpi/Linux io.github.spodpi.Spodpi1 StartAtBoot

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = configure ]; then
+    systemd-sysusers /usr/lib/sysusers.d/spodpi.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if ! systemctl reload dbus.service; then
+            printf '%s\n' 'Spodpi: D-Bus ilkesi bir sonraki önyüklemede yeniden okunacak.' >&2
+        fi
+        if systemctl is-active --quiet spodpi-daemon.service; then
+            systemctl restart spodpi-daemon.service
+        fi
+    fi
+fi

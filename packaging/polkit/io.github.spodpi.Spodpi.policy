@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Spodpi</vendor>
+  <action id="io.github.spodpi.Spodpi.manage">
+    <description>Manage the Spodpi network profile</description>
+    <description xml:lang="tr">Spodpi ağ profilini yönet</description>
+    <message>Administrator authorization is required to manage Spodpi.</message>
+    <message xml:lang="tr">Spodpi ağ profilini yönetmek için yönetici yetkisi gerekir.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

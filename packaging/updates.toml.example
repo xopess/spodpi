@@ -1,0 +1,6 @@
+# Set the repository and the raw 32-byte Ed25519 public key encoded as hex.
+# The trusted release publisher retains the private key offline.
+#
+# repository = "publisher/project"
+# public_key = "<64 hexadecimal characters>"
+# data_repository = "publisher/profile-data"
