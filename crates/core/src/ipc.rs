@@ -1,4 +1,4 @@
-use crate::config::Strategy;
+use crate::config::{DpiMethod, Strategy, TrafficMode};
 use serde::{Deserialize, Serialize};
 
 pub const BUS_NAME: &str = "io.github.spodpi.Spodpi";
@@ -67,6 +67,8 @@ impl DnsEnvironment {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub active: bool,
+    #[serde(default)]
+    pub traffic_mode: Option<TrafficMode>,
     pub proxy_port: Option<u16>,
     pub can_stop: bool,
     pub autostart: bool,
@@ -76,11 +78,30 @@ pub struct Status {
     pub tested: usize,
     pub candidate_count: usize,
     pub recommendation: Option<Strategy>,
+    #[serde(default)]
+    pub recommended_method: Option<DpiMethod>,
     pub dns_active: bool,
     #[serde(default)]
     pub dns_environment: DnsEnvironment,
     pub wireguard_active: bool,
+    #[serde(default)]
+    pub openvpn_active: bool,
+    #[serde(default)]
+    pub openvpn_profile: Option<String>,
+    #[serde(default)]
+    pub openvpn_has_auth: bool,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenvpnConfigRequest {
+    pub name: String,
+    pub config: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

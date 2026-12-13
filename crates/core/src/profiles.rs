@@ -1,4 +1,7 @@
-use crate::{config::Strategy, domain::Domain};
+use crate::{
+    config::{DpiMethod, Strategy},
+    domain::Domain,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +27,18 @@ pub struct Service {
 pub struct Isp {
     pub name: String,
     pub strategies: Vec<Strategy>,
+    #[serde(default)]
+    pub methods: Vec<DpiMethod>,
+}
+
+impl Isp {
+    pub fn available_methods(&self) -> &[DpiMethod] {
+        if self.methods.is_empty() {
+            &DpiMethod::ALL
+        } else {
+            &self.methods
+        }
+    }
 }
 
 impl Catalog {
@@ -56,6 +71,8 @@ impl Catalog {
                     && !isp.strategies.is_empty()
                     && isp.strategies.len() <= 2
                     && isp.strategies.iter().collect::<BTreeSet<_>>().len() == isp.strategies.len()
+                    && isp.methods.len() <= 32
+                    && isp.methods.iter().collect::<BTreeSet<_>>().len() == isp.methods.len()
             })
     }
 }
@@ -78,6 +95,14 @@ mod tests {
 
     #[test]
     fn bundled_catalog_passes_the_same_validation_as_downloaded_data() {
-        assert!(Catalog::built_in().valid());
+        let catalog = Catalog::built_in();
+        assert!(catalog.valid());
+        for (id, isp) in &catalog.isps {
+            assert!(
+                (10..=15).contains(&isp.methods.len()),
+                "ISP {id} should have 10-15 DPI methods, got {}",
+                isp.methods.len()
+            );
+        }
     }
 }
