@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "idna",
  "proptest",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "fluent-bundle",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-updater"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",

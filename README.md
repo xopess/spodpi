@@ -2,16 +2,17 @@
 
 Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünmüş yönlendirme sunan, Türkçe arayüzlü bir uygulamadır. GTK4/libadwaita arayüzü normal kullanıcı yetkisiyle çalışır. Ağ kurallarını ayrı bir systemd servisi yönetir ve yönetici onayı gereken işlemlerde polkit kullanır. Spodpi telemetri göndermez.
 
-**Güncel kararlı sürüm 0.1.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v0.1.0) · [Sorun giderme](#sorun-giderme)
+**Güncel kararlı sürüm 0.2.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v0.2.0) · [Sorun giderme](#sorun-giderme)
 
 ## Özellikler
 
 | Özellik | Ne işe yarar |
 | --- | --- |
-| **Zapret / nfqws** | Seçili alan adlarının HTTP ve TLS trafiğine DPI stratejisi uygular. Netfilter, alanı ayırt etmek için diğer bağlantıların ilk paketlerini de inceleyebilir. |
+| **Zapret / nfqws** | TCP 80 ve 443 üzerindeki HTTP/TLS trafiğine ve tarayıcı QUIC bağlantılarına, bölünmüş tünelleme ayarına göre seçili alan adlarında veya sistem genelinde ISS’ye özel 14–15 farklı DPI aşma yöntemi uygular. |
 | **ByeDPI / ciadpi** | SOCKS5 destekleyen uygulamaları yerel bir proxy üzerinden çalıştırır. UDP desteği istemcinin SOCKS5 UDP ASSOCIATE davranışına bağlıdır. |
-| **Şifreli DNS** | systemd-resolved üzerinden seçili alanları Quad9 veya Cloudflare’a DoH ya da DoT ile yönlendirir. |
+| **Şifreli DNS** | systemd-resolved üzerinden bölünmüş modda seçili alanları, sistem genelinde ise tüm DNS sorgularını Cloudflare, Quad9, Google veya AdGuard’a DoH ya da DoT ile yönlendirir. |
 | **WireGuard** | Seçili alanların çözümlenen IP adreslerini ayrı bir tünele yönlendirir. Aynı CDN IP’sini paylaşan siteler de bu rotayı kullanabilir. |
+| **OpenVPN** | Arayüzden yüklenen `.ovpn` profili (ve isteğe bağlı kullanıcı adı/parola) ile bölünmüş modda seçili hedefleri, sistem genelinde tüm internet trafiğini `spodpi-ovpn` tüneli üzerinden yönlendirir. |
 | **Arka plan çalışması** | Etkin profil arayüzden çıkıldığında sürer. İsteğe bağlı olarak sistem açılışında, masaüstü oturumu açılmadan başlar. |
 | **İmzalı güncellemeler** | GitHub Releases üzerinden sürüm denetimi yapar. AppImage güncellemelerini Ed25519 ve SHA-256 ile doğrular. |
 
@@ -19,24 +20,24 @@ Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünm
 
 Yayımlanan paketler **Linux x86_64** ve **glibc 2.39 veya üzeri** içindir. Spodpi systemd, D-Bus, polkit ve bir grafik kimlik doğrulama ajanı kullanır. Arayüz için GTK4 ve libadwaita, Zapret için nftables gerekir. Şifreli DNS için systemd-resolved, WireGuard için wireguard-tools gerekir.
 
-[0.1.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v0.1.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
+[0.2.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v0.2.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
 
 ### Debian ve Ubuntu
 
 ```sh
-sudo apt install ./spodpi_0.1.0-1_amd64.deb
+sudo apt install ./spodpi_0.2.0-1_amd64.deb
 ```
 
 Paket arayüzü, daemon’u ve masaüstü girdisini kurar. Uygulama menüsünde **Spodpi** diye arayın. Daha eski glibc kullanan dağıtımlarda paketi hedef dağıtımda yeniden derleyin.
 
 ### AppImage ve ayrı daemon
 
-Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-0.1.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
+Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-0.2.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
 
 ```sh
-tar -xzf spodpi-daemon-0.1.0-linux-x86_64.tar.gz
+tar -xzf spodpi-daemon-0.2.0-linux-x86_64.tar.gz
 (
-  cd spodpi-daemon-0.1.0-linux-x86_64
+  cd spodpi-daemon-0.2.0-linux-x86_64
   sudo env SPODPI_RELEASE_DIR="$PWD/bin" sh packaging/install.sh daemon
 )
 chmod +x Spodpi-x86_64.AppImage
@@ -56,7 +57,7 @@ FUSE kullanılamıyorsa `APPIMAGE_EXTRACT_AND_RUN=1 ./Spodpi-x86_64.AppImage` il
 Rust 1.100.1 ile doğrulandı. Dağıtımınızın çalışma zamanı bağımlılıklarını da yükleyin.
 
 ```sh
-git clone --branch v0.1.0 https://github.com/xopess/spodpi.git
+git clone --branch v0.2.0 https://github.com/xopess/spodpi.git
 cd spodpi
 cargo build --locked --release --workspace
 sudo sh packaging/install.sh install
@@ -74,10 +75,10 @@ Daemon her motor başlangıcında dosyanın sahipliğini ve SHA-256 özetini den
 
 ## Kullanım
 
-1. **Servisler ve alan adları** ekranında Discord, Roblox veya kendi alanlarınızı seçin.
-2. **ISS profili ve strateji** ekranında motoru ve sağlayıcınızı seçin. **Otomatik strateji bul**, HTTPS erişimini aday stratejiler arasında karşılaştırır.
-3. **Durum → Etkinleştir** ile profili başlatın ve gerekirse yönetici istemini onaylayın. Etkin profilin motoru, alanları veya DNS ayarı değiştiğinde **Durdur** ve **Etkinleştir** ile yeniden uygulayın.
-4. ByeDPI için **Uygulamalar** ekranında uygulamanın tam yolunu ve proxy argümanlarını girip oradan başlatın. Chromium tabanlı istemcilerde örnek argüman `--proxy-server={proxy}`. `socks5h` URL’si kabul eden istemcilerde `{proxy_dns}` kullanılabilir. Önceden açık süreçler yeni argümanları görmezden gelebilir.
+1. **Bölünmüş tünelleme** ekranında servisleri, kendi alan adlarınızı ve uygulamaları tek yerde seçin. Anahtar varsayılan olarak açıktır. Servisler ve alan adları için doğrulanmış Zapret, uygulamalar için doğrulanmış ByeDPI gerekir. İki seçim türünü birlikte kullanıyorsanız iki motoru da kurun. Boş bir seçimde DPI atlatma uygulanmaz. Anahtar kapalıyken Zapret sistem genelindeki TCP 80/443 HTTP/TLS bağlantılarına uygulanır. Şifreli DNS ve WireGuard seçili alanları kullanmaya devam eder.
+2. **ISS profili ve strateji** ekranında sağlayıcınızı seçin. **Otomatik strateji bul**, servisler veya alan adları üzerinden HTTPS erişimini aday stratejiler arasında karşılaştırır.
+3. **Durum → Etkinleştir** ile profili başlatın ve gerekirse yönetici istemini onaylayın. Profil etkinken anahtarı değiştirdiğinizde yeni kapsam hemen uygulanır. Bölünmüş modda liste değişiklikleri için **Seçimleri uygula** düğmesini kullanın.
+4. **Bölünmüş tünelleme → Uygulamalar** bölümünde SOCKS5 destekleyen uygulamanın tam yolunu ve proxy argümanlarını girin, uygulamayı seçin ve buradan başlatın. Chromium tabanlı istemciler için örnek argüman `--proxy-server={proxy}`. `socks5h` URL’si kabul eden istemcilerde `{proxy_dns}` kullanılabilir. Önceden açık süreçler yeni argümanları görmezden gelebilir. Profil yeniden uygulanınca proxy adresi değişirse uygulamayı buradan yeniden başlatın.
 5. **Çıkış** arayüzü kapatır. Etkin profil arka planda sürer. Profili kapatmak için **Durdur**’a basın. **Ayarlar → Bilgisayar açıldığında Spodpi servisini başlat** seçeneği mevcut profili sistem açılışı için kaydeder.
 
 ### Şifreli DNS ve WireGuard
@@ -86,7 +87,7 @@ Alan bazlı DoH/DoT için sistem çözümlemesi systemd-resolved üzerinden geç
 
 WireGuard için sağlayıcınızdan aldığınız eş bilgilerini `/etc/spodpi/wireguard.toml` dosyasına kaydedin. İstemci özel anahtarı `/etc/spodpi/wireguard.key` konumunda root sahipliğinde ve `0600` izinli olmalıdır. Daemon sayısal endpoint IP’si, port ve istemci CIDR’lerini kullanır. [WireGuard yapılandırma örneği](packaging/wireguard.toml.example)
 
-Zapret’in iptables-nft yedek yolu, yönetici tarafından önceden hazırlanmış `spodpi-egress` ağ ad alanında çalışır. Bu kurulum ayrı yönlendirme, iki doğrulanmış motor ve daemon için `CAP_SYS_ADMIN` gerektirir. Bu yolda WireGuard’ı kapalı tutun. [iptables-nft örneği](packaging/iptables.toml.example)
+Grafik arayüzdeki kapsamlar nftables kullanır. Önceki profiller için Zapret’in iptables-nft yedek yolu, yönetici tarafından önceden hazırlanmış `spodpi-egress` ağ ad alanında çalışır. Bu kurulum ayrı yönlendirme, iki doğrulanmış motor ve daemon için `CAP_SYS_ADMIN` gerektirir. Bu yolda WireGuard’ı kapalı tutun. [iptables-nft örneği](packaging/iptables.toml.example)
 
 ## Güncelleme ve paket doğrulama
 
