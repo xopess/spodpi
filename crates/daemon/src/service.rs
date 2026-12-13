@@ -1,13 +1,13 @@
 use crate::{
-    engines::{EngineConfig, RunningEngine, Scope},
-    network::{dns::Dns, wireguard::WireGuard},
+    engines::{ActiveEngines, EngineConfig, Scope},
+    network::{dns::Dns, openvpn::OpenVpn, wireguard::WireGuard},
     process, strategy,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use spodpi_core::{
-    config::{DnsMode, MAX_REQUEST_BYTES, Profile},
-    ipc::{LogEntry, MANAGE_ACTION, PROTOCOL_VERSION, Status},
+    config::{DnsMode, DpiMethod, DpiPlan, EngineKind, MAX_REQUEST_BYTES, Profile, TrafficMode},
+    ipc::{LogEntry, MANAGE_ACTION, OpenvpnConfigRequest, PROTOCOL_VERSION, Status},
     profiles::Catalog,
 };
 use spodpi_updater::{
@@ -44,6 +44,7 @@ struct State {
     logs: VecDeque<(u32, LogEntry)>,
     errors: HashMap<u32, String>,
     recommendations: HashMap<u32, spodpi_core::config::Strategy>,
+    recommended_methods: HashMap<u32, DpiMethod>,
     account: (u32, u32),
 }
 
@@ -56,9 +57,11 @@ struct Job {
 
 struct Active {
     owner_uid: u32,
-    engine: RunningEngine,
+    engine: ActiveEngines,
+    profile: Profile,
     dns: Option<Dns>,
     wireguard: Option<WireGuard>,
+    openvpn: Option<OpenVpn>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -71,6 +74,10 @@ struct BootProfile {
 impl Active {
     async fn stop(mut self) -> Result<()> {
         let engine_result = self.engine.stop().await;
+        let openvpn_result = match self.openvpn.take() {
+            Some(openvpn) => openvpn.stop().await,
+            None => Ok(()),
+        };
         let wireguard_result = match self.wireguard.take() {
             Some(wireguard) => wireguard.stop().await,
             None => Ok(()),
@@ -79,7 +86,10 @@ impl Active {
             Some(dns) => dns.stop().await,
             None => Ok(()),
         };
-        engine_result.and(wireguard_result).and(dns_result)
+        engine_result
+            .and(openvpn_result)
+            .and(wireguard_result)
+            .and(dns_result)
     }
 }
 
@@ -137,6 +147,15 @@ impl State {
             self.record(uid, "Strateji araması iptal edildi");
         } else if let Some(error) = progress.error {
             self.error(uid, &anyhow::anyhow!(error));
+        } else if let Some(method) = progress.recommended_method {
+            self.recommended_methods.insert(uid, method);
+            if let Some(strategy) = progress.recommendation {
+                self.recommendations.insert(uid, strategy);
+            }
+            self.record(
+                uid,
+                format!("Daha iyi bir DPI yöntemi bulundu · {}", method.label()),
+            );
         } else if let Some(strategy) = progress.recommendation {
             self.recommendations.insert(uid, strategy);
             self.record(uid, "Daha iyi bir strateji bulundu");
@@ -144,6 +163,7 @@ impl State {
             self.record(uid, "Temel ölçümü iyileştiren bir strateji bulunamadı");
         }
     }
+
     async fn activate(&mut self, bus: &zbus::Connection, uid: u32, profile: Profile) -> Result<()> {
         self.reap_job().await;
         ensure!(self.job.is_none(), "Strateji araması sürüyor");
@@ -153,30 +173,42 @@ impl State {
                 .is_none_or(|current| current.owner_uid == uid),
             "Ağ profili başka bir kullanıcının denetiminde"
         );
-        let domains = profile.selected_domains(&self.catalog)?;
+        let (plan, domains) = profile.activation(&self.catalog)?;
         ensure!(
-            !(profile.wireguard
-                && profile.engine == spodpi_core::config::EngineKind::Zapret
+            !((profile.wireguard || profile.openvpn)
+                && plan == DpiPlan::Legacy(EngineKind::Zapret)
                 && crate::network::iptables::configured()?),
-            "WireGuard ile ağ ad alanı yedeği birlikte kullanılamaz"
+            "VPN tüneli ile ağ ad alanı yedeği birlikte kullanılamaz"
         );
+        ActiveEngines::preflight(plan)?;
+        let previous = self.active.as_ref().map(|active| active.profile.clone());
         self.stop().await?;
         let mut dns = None;
         let mut wireguard = None;
+        let mut openvpn = None;
+        let scoped_domains = (plan != DpiPlan::System).then_some(&domains);
         let result = async {
             if profile.dns != DnsMode::Off {
-                dns = Some(Dns::start(bus, profile.dns, profile.dns_provider, &domains).await?);
+                dns = Some(
+                    Dns::start(bus, profile.dns, profile.dns_provider, scoped_domains).await?,
+                );
             }
             if profile.wireguard {
                 wireguard = Some(WireGuard::start(&domains).await?);
             }
-            RunningEngine::start(
-                profile.engine,
+            if profile.openvpn {
+                openvpn = Some(OpenVpn::start(scoped_domains).await?);
+            }
+            ActiveEngines::start(
+                plan,
                 EngineConfig {
                     domains: &domains,
                     strategy: profile.strategy,
+                    dpi_method: profile.dpi_method,
+                    quic_mode: profile.quic_mode,
                     scope: Scope::Host,
                     account: self.account,
+                    unfiltered: false,
                 },
             )
             .await
@@ -187,19 +219,29 @@ impl State {
                 self.active = Some(Active {
                     owner_uid: uid,
                     engine,
+                    profile,
                     dns,
                     wireguard,
+                    openvpn,
                 });
                 self.errors.remove(&uid);
                 self.record(uid, "Ağ profili etkinleştirildi");
                 Ok(())
             }
-            Err(error) => {
+            Err(mut error) => {
+                if let Some(openvpn) = openvpn {
+                    let _ = openvpn.stop().await;
+                }
                 if let Some(wireguard) = wireguard {
                     let _ = wireguard.stop().await;
                 }
                 if let Some(mut dns) = dns {
                     let _ = dns.stop().await;
+                }
+                if let Some(previous) = previous
+                    && let Err(restore) = Box::pin(self.activate(bus, uid, previous)).await
+                {
+                    error = error.context(format!("Önceki profil yeniden açılamadı: {restore:#}"));
                 }
                 self.error(uid, &error);
                 Err(error)
@@ -225,6 +267,7 @@ impl Control {
                 logs: VecDeque::new(),
                 errors: HashMap::new(),
                 recommendations: HashMap::new(),
+                recommended_methods: HashMap::new(),
                 account,
             })),
         }
@@ -239,12 +282,22 @@ impl Control {
         {
             job.cancel.send_replace(true);
         }
-        if let Some(active) = &mut state.active
-            && !active.engine.status().is_ok_and(|status| status.running)
-        {
-            let uid = active.owner_uid;
+        let mut failure = None;
+        if let Some(active) = &mut state.active {
+            if !active.engine.status().is_ok_and(|status| status.running) {
+                failure = Some((active.owner_uid, "Motor beklenmedik biçimde durdu"));
+            } else if let Some(openvpn) = active.openvpn.as_mut()
+                && !openvpn.running().unwrap_or(false)
+            {
+                failure = Some((
+                    active.owner_uid,
+                    "OpenVPN bağlantısı beklenmedik biçimde koptu",
+                ));
+            }
+        }
+        if let Some((uid, reason)) = failure {
             state.stop().await?;
-            state.error(uid, &anyhow::anyhow!("Motor beklenmedik biçimde durdu"));
+            state.error(uid, &anyhow::anyhow!(reason));
         }
         Ok(())
     }
@@ -274,21 +327,28 @@ impl Control {
         let dns_environment = crate::network::dns::environment(bus)
             .await
             .unwrap_or_default();
+        let ovpn_summary = crate::network::openvpn::summary();
         let mut state = self.data.lock().await;
         state.reap_job().await;
         let mut status = Status {
             autostart: read_autostart(client.uid).map_err(failed)?.is_some(),
             boot_autostart: Some(boot_profile_path().try_exists().map_err(failed)?),
             active: state.active.is_some(),
+            traffic_mode: Some(TrafficMode::Legacy),
             last_error: state.errors.get(&client.uid).cloned(),
             recommendation: state.recommendations.get(&client.uid).copied(),
+            recommended_method: state.recommended_methods.get(&client.uid).copied(),
             dns_environment,
+            openvpn_profile: ovpn_summary.profile_name,
+            openvpn_has_auth: ovpn_summary.has_auth,
             ..Status::default()
         };
         if let Some(active) = state.active.as_mut() {
             status.can_stop = active.owner_uid == client.uid;
+            status.traffic_mode = Some(active.profile.traffic_mode);
             status.dns_active = active.dns.is_some();
             status.wireguard_active = active.wireguard.is_some();
+            status.openvpn_active = active.openvpn.is_some();
             if status.can_stop {
                 status.proxy_port = active.engine.status().map_err(failed)?.proxy_port;
             }
@@ -355,9 +415,50 @@ impl Control {
             if let Some(dns) = active.dns.as_mut() {
                 dns.stop().await.map_err(failed)?;
                 active.dns = None;
+                active.profile.dns = DnsMode::Off;
                 state.record(client.uid, "Önceki DNS ayarlarına dönüldü");
             }
         }
+        Ok(())
+    }
+
+    async fn save_openvpn_config(
+        &self,
+        json: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        if json.len() > 300 * 1024 {
+            return Err(fdo::Error::InvalidArgs(
+                "OpenVPN yapılandırma isteği çok büyük".into(),
+            ));
+        }
+        let request: OpenvpnConfigRequest = serde_json::from_str(json).map_err(failed)?;
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        crate::network::openvpn::save_config(request).map_err(failed)?;
+        state.record(client.uid, "OpenVPN profili doğrulandı ve kaydedildi");
+        Ok(())
+    }
+
+    async fn remove_openvpn_config(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = authorized_client(bus, &header).await?;
+        let mut state = self.data.lock().await;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.openvpn.is_some())
+        {
+            return Err(fdo::Error::Failed(
+                "OpenVPN profilini silmeden önce etkin bağlantıyı durdurun".into(),
+            ));
+        }
+        crate::network::openvpn::remove_config().map_err(failed)?;
+        state.record(client.uid, "Kayıtlı OpenVPN profili kaldırıldı");
         Ok(())
     }
 
@@ -377,13 +478,20 @@ impl Control {
         if state
             .active
             .as_ref()
-            .is_some_and(|active| matches!(active.engine, RunningEngine::Isolated(_)))
+            .is_some_and(|active| active.engine.isolated())
         {
             return Err(fdo::Error::Failed(
                 "Ağ ad alanı yedeğinde strateji aramadan önce etkin profili durdurun".into(),
             ));
         }
-        profile.selected_domains(&state.catalog).map_err(failed)?;
+        if !state.catalog.isps.contains_key(&profile.isp) {
+            return Err(fdo::Error::Failed(
+                "Seçili internet servis sağlayıcısı bulunamadı".into(),
+            ));
+        }
+        if profile.traffic_mode != TrafficMode::System {
+            profile.selected_domains(&state.catalog).map_err(failed)?;
+        }
         let (cancel, cancel_receiver) = watch::channel(false);
         let (progress_sender, progress) = watch::channel(strategy::Progress::default());
         let task = tokio::spawn(strategy::run(
@@ -395,6 +503,7 @@ impl Control {
         ));
         state.errors.remove(&client.uid);
         state.recommendations.remove(&client.uid);
+        state.recommended_methods.remove(&client.uid);
         state.record(client.uid, "Strateji araması başladı");
         state.job = Some(Job {
             owner: client,
@@ -432,7 +541,7 @@ impl Control {
         let path = autostart_path(client.uid);
         if enabled {
             let profile = Profile::from_request(json).map_err(failed)?;
-            profile.selected_domains(&state.catalog).map_err(failed)?;
+            profile.activation(&state.catalog).map_err(failed)?;
             let toml = toml::to_string(&profile).map_err(failed)?;
             process::atomic_write(&path, toml.as_bytes(), 0o600).map_err(failed)?;
         } else if let Err(error) = std::fs::remove_file(&path)
@@ -475,7 +584,7 @@ impl Control {
         let path = boot_profile_path();
         if enabled {
             let profile = Profile::from_request(json).map_err(failed)?;
-            profile.selected_domains(&state.catalog).map_err(failed)?;
+            profile.activation(&state.catalog).map_err(failed)?;
             let boot = BootProfile {
                 uid: client.uid,
                 profile,

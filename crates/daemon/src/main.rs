@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
             .context("Bir Spodpi daemon süreci zaten çalışıyor");
     }
     cleanup().await?;
-    for name in ["hosts.new", "probe-hosts.new"] {
+    for name in ["hosts.new", "probe-hosts.new", "openvpn.conf.new", "openvpn.log.new"] {
         let _ = std::fs::remove_file(Path::new(process::RUNTIME).join(name));
     }
     let service = service::Control::new(account);
@@ -102,6 +102,7 @@ async fn cleanup() -> Result<()> {
     let engine = engines::cleanup().await;
     let dns = network::dns::cleanup().await;
     let wireguard = network::wireguard::cleanup().await;
+    let openvpn = network::openvpn::cleanup().await;
     let fallback = network::iptables::cleanup().await;
-    engine.and(dns).and(wireguard).and(fallback)
+    engine.and(dns).and(wireguard).and(openvpn).and(fallback)
 }

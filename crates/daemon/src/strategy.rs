@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use spodpi_core::{
-    config::{Profile, Strategy},
+    config::{DpiMethod, Profile, ProfileError, Strategy, TrafficMode},
     domain::Domain,
     profiles::Catalog,
 };
@@ -35,6 +35,7 @@ pub struct Progress {
     pub tested: usize,
     pub count: usize,
     pub recommendation: Option<Strategy>,
+    pub recommended_method: Option<DpiMethod>,
     pub error: Option<String>,
     pub done: bool,
     pub measurements: Vec<String>,
@@ -51,7 +52,10 @@ pub async fn run(
     progress.send_modify(|state| {
         state.done = true;
         match result {
-            Ok(strategy) => state.recommendation = strategy,
+            Ok(method) => {
+                state.recommended_method = method;
+                state.recommendation = method.map(DpiMethod::fallback_strategy);
+            }
             Err(error) => state.error = Some(error.to_string()),
         }
     });
@@ -63,18 +67,36 @@ async fn measure(
     progress: &watch::Sender<Progress>,
     mut cancel: watch::Receiver<bool>,
     account: (u32, u32),
-) -> Result<Option<Strategy>> {
-    let domains = profile.selected_domains(catalog)?;
+) -> Result<Option<DpiMethod>> {
+    let domains = match profile.selected_domains(catalog) {
+        Err(ProfileError::Empty) if profile.traffic_mode == TrafficMode::System => catalog
+            .services
+            .values()
+            .flat_map(|service| service.domains.iter().cloned())
+            .collect(),
+        result => result?,
+    };
     let mut probe_domains: BTreeSet<Domain> = profile.domains.clone();
     for id in &profile.services {
-        probe_domains.extend(catalog.services[id].probes.iter().cloned());
+        if let Some(service) = catalog.services.get(id) {
+            probe_domains.extend(service.probes.iter().cloned());
+        }
+    }
+    if probe_domains.is_empty() && profile.traffic_mode == TrafficMode::System {
+        for service in catalog.services.values() {
+            probe_domains.extend(service.probes.iter().cloned());
+        }
     }
     if probe_domains.is_empty() {
         probe_domains.extend(domains.iter().cloned());
     }
     let probe_domains: Vec<_> = probe_domains.into_iter().take(6).collect();
-    let strategies = &catalog.isps[&profile.isp].strategies;
-    progress.send_modify(|state| state.count = strategies.len());
+    let isp = catalog
+        .isps
+        .get(&profile.isp)
+        .context("Seçili internet servis sağlayıcısı bulunamadı")?;
+    let methods = isp.available_methods();
+    progress.send_modify(|state| state.count = methods.len());
     let baseline = tokio::select! {
         result = probe(&probe_domains, None, account) => result?,
         _ = cancel.wait_for(|value| *value) => return Ok(None),
@@ -84,17 +106,25 @@ async fn measure(
     let mut winner = None;
     let mut first_failure = None;
     let mut tested_successfully = false;
-    for (index, &strategy) in strategies.iter().enumerate() {
+    for (index, &method) in methods.iter().enumerate() {
         if *cancel.borrow() {
             return Ok(None);
         }
         let config = EngineConfig {
             domains: &domains,
-            strategy,
+            strategy: method.fallback_strategy(),
+            dpi_method: Some(method),
+            quic_mode: profile.quic_mode,
             scope: Scope::Probe,
             account,
+            unfiltered: profile.traffic_mode == TrafficMode::System,
         };
-        match RunningEngine::start(profile.engine, config).await {
+        let candidate = if profile.traffic_mode == TrafficMode::Legacy {
+            RunningEngine::start(profile.engine, config).await
+        } else {
+            RunningEngine::start_native_zapret(config).await
+        };
+        match candidate {
             Ok(mut candidate) => {
                 let score = tokio::select! {
                     result = candidate.test(&probe_domains, account) => Some(result),
@@ -104,23 +134,18 @@ async fn measure(
                 let Some(score) = score else { return Ok(None) };
                 match score {
                     Ok(score) => {
-                        log_measurement(
-                            progress,
-                            strategy_label(strategy),
-                            score,
-                            probe_domains.len(),
-                        );
+                        log_measurement(progress, method.label(), score, probe_domains.len());
                         tested_successfully = true;
                         if score.beats(best) {
                             best = score;
-                            winner = Some(strategy);
+                            winner = Some(method);
                         }
                     }
                     Err(error) => {
                         progress.send_modify(|state| {
                             state.measurements.push(format!(
                                 "{} · ölçüm başarısız · {error}",
-                                strategy_label(strategy)
+                                method.label()
                             ))
                         });
                         first_failure.get_or_insert(error);
@@ -131,7 +156,7 @@ async fn measure(
                 progress.send_modify(|state| {
                     state.measurements.push(format!(
                         "{} · motor başlatılamadı · {error}",
-                        strategy_label(strategy)
+                        method.label()
                     ))
                 });
                 first_failure.get_or_insert(error);
@@ -143,13 +168,6 @@ async fn measure(
         return Err(error);
     }
     Ok(winner)
-}
-
-fn strategy_label(strategy: Strategy) -> &'static str {
-    match strategy {
-        Strategy::Split => "Bölme",
-        Strategy::Disorder => "Sıra değiştirme",
-    }
 }
 
 fn log_measurement(
@@ -177,7 +195,7 @@ pub async fn probe(domains: &[Domain], port: Option<u16>, account: (u32, u32)) -
         .arg(port.unwrap_or_default().to_string());
     command.args(domains.iter().map(Domain::as_str));
     let output = timeout(
-        Duration::from_secs(12),
+        Duration::from_secs(10),
         command
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
@@ -191,7 +209,7 @@ pub async fn probe(domains: &[Domain], port: Option<u16>, account: (u32, u32)) -
 
 pub async fn worker(port: u16, domains: Vec<Domain>) -> Result<()> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_millis(2800))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .http1_only();

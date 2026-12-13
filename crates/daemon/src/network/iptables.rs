@@ -222,7 +222,7 @@ impl Engine for Isolated {
         let port = bridge.local_addr()?.port();
         let list = write_hostlist(&config)?;
         let mut nfqws = command(&nfqws)?
-            .args(nfqws_command_args(&config, list.clone()))
+            .args(nfqws_command_args(&config, Some(&list)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?;
