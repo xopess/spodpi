@@ -131,14 +131,17 @@ async fn rejects_signed_appimage_downgrade() {
 #[tokio::test]
 async fn verifies_network_assets_and_rolls_back_failed_activation() {
     let case = Case::new();
+    let mut next: semver::Version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    next.patch += 1;
+    let next = next.to_string();
     for rejection in ["key", "manifest", "missing", "sha", "short", "health"] {
-        let error = case.install("0.1.1", rejection).await.unwrap_err();
+        let error = case.install(&next, rejection).await.unwrap_err();
         case.assert_restored();
         println!("Local TLS fixture rejected {rejection}: {error:#}");
     }
-    case.install("0.1.1", "valid").await.unwrap();
+    case.install(&next, "valid").await.unwrap();
     assert_eq!(fs::read(&case.target.previous).unwrap(), OLD);
     let current = fs::read(&case.target.image).unwrap();
     assert!(current.starts_with(b"#!/bin/sh"));
-    println!("Signed 0.1.1 installed, previous image bytes preserved");
+    println!("Signed {next} installed, previous image bytes preserved");
 }
