@@ -1,5 +1,5 @@
 schema = 1
-version = 1
+version = 2
 
 [services.discord]
 name = "Discord"
@@ -11,26 +11,185 @@ name = "Roblox"
 domains = ["roblox.com", "rbxcdn.com", "roblox.net"]
 probes = ["www.roblox.com"]
 
-[isps.other]
-name = "Diğer"
-strategies = ["split", "disorder"]
+[services.wattpad]
+name = "Wattpad"
+domains = ["wattpad.com", "wattpad.net"]
+probes = ["www.wattpad.com"]
+
+[services.pastebin]
+name = "Pastebin"
+domains = ["pastebin.com"]
+probes = ["pastebin.com"]
+
+[services.imgur]
+name = "Imgur"
+domains = ["imgur.com"]
+probes = ["imgur.com"]
+
+[services.newgrounds]
+name = "Newgrounds"
+domains = ["newgrounds.com", "ngfiles.com"]
+probes = ["www.newgrounds.com"]
 
 [isps.turk_telekom]
 name = "Türk Telekom"
-strategies = ["split", "disorder"]
+strategies = ["disorder", "split"]
+methods = [
+    "multidisorder_midsld",
+    "multisplit_sni",
+    "fake_multidisorder_badseq",
+    "fake_multisplit_badseq",
+    "hostfakesplit_cloudflare",
+    "fake_multidisorder_md5sig",
+    "fake_multisplit_md5sig",
+    "fakeddisorder_badseq_md5",
+    "fakedsplit_badseq",
+    "seqovl_multisplit",
+    "ttl4_fake_multisplit",
+    "fake_autottl_multisplit",
+    "fake_autottl_multidisorder",
+    "wssize_multidisorder",
+    "datanoack_fake_disorder",
+]
 
 [isps.superonline]
 name = "Superonline"
 strategies = ["disorder", "split"]
+methods = [
+    "wssize_multidisorder",
+    "fake_autottl_multidisorder",
+    "datanoack_fake_disorder",
+    "hostfakesplit_cloudflare",
+    "fake_autottl_multisplit",
+    "ttl4_fake_multisplit",
+    "fake_multidisorder_badseq",
+    "fake_multisplit_badseq",
+    "fakeddisorder_badseq_md5",
+    "fakedsplit_badseq",
+    "fake_multidisorder_md5sig",
+    "fake_multisplit_md5sig",
+    "seqovl_multisplit",
+    "multidisorder_midsld",
+    "multisplit_sni",
+]
 
 [isps.turknet]
 name = "TurkNet"
 strategies = ["split", "disorder"]
+methods = [
+    "multisplit_sni",
+    "multidisorder_midsld",
+    "seqovl_multisplit",
+    "fake_multisplit_badseq",
+    "fake_multidisorder_badseq",
+    "hostfakesplit_cloudflare",
+    "fakedsplit_badseq",
+    "fakeddisorder_badseq_md5",
+    "fake_multisplit_md5sig",
+    "fake_multidisorder_md5sig",
+    "fake_autottl_multisplit",
+    "ttl4_fake_multisplit",
+    "wssize_multidisorder",
+    "datanoack_fake_disorder",
+]
 
 [isps.vodafone]
 name = "Vodafone"
-strategies = ["split", "disorder"]
+strategies = ["disorder", "split"]
+methods = [
+    "fake_multidisorder_md5sig",
+    "fake_multisplit_md5sig",
+    "fake_autottl_multidisorder",
+    "wssize_multidisorder",
+    "hostfakesplit_cloudflare",
+    "fake_multidisorder_badseq",
+    "fake_multisplit_badseq",
+    "fakeddisorder_badseq_md5",
+    "fakedsplit_badseq",
+    "ttl4_fake_multisplit",
+    "fake_autottl_multisplit",
+    "seqovl_multisplit",
+    "multidisorder_midsld",
+    "datanoack_fake_disorder",
+]
 
 [isps.turkcell]
 name = "Turkcell"
 strategies = ["disorder", "split"]
+methods = [
+    "wssize_multidisorder",
+    "fake_autottl_multidisorder",
+    "datanoack_fake_disorder",
+    "fake_multidisorder_md5sig",
+    "hostfakesplit_cloudflare",
+    "ttl4_fake_multisplit",
+    "fake_autottl_multisplit",
+    "fakeddisorder_badseq_md5",
+    "fake_multidisorder_badseq",
+    "fake_multisplit_badseq",
+    "fake_multisplit_md5sig",
+    "fakedsplit_badseq",
+    "seqovl_multisplit",
+    "multidisorder_midsld",
+]
+
+[isps.kablonet]
+name = "Türksat Kablonet"
+strategies = ["split", "disorder"]
+methods = [
+    "fake_multisplit_badseq",
+    "fake_multidisorder_badseq",
+    "multisplit_sni",
+    "multidisorder_midsld",
+    "hostfakesplit_cloudflare",
+    "fakedsplit_badseq",
+    "fakeddisorder_badseq_md5",
+    "fake_autottl_multisplit",
+    "fake_autottl_multidisorder",
+    "ttl4_fake_multisplit",
+    "fake_multisplit_md5sig",
+    "seqovl_multisplit",
+    "wssize_multidisorder",
+    "datanoack_fake_disorder",
+]
+
+[isps.millenicom]
+name = "Millenicom"
+strategies = ["disorder", "split"]
+methods = [
+    "multidisorder_midsld",
+    "multisplit_sni",
+    "fake_multidisorder_badseq",
+    "fake_multisplit_badseq",
+    "hostfakesplit_cloudflare",
+    "fake_autottl_multisplit",
+    "fake_autottl_multidisorder",
+    "fakeddisorder_badseq_md5",
+    "fakedsplit_badseq",
+    "fake_multidisorder_md5sig",
+    "ttl4_fake_multisplit",
+    "seqovl_multisplit",
+    "wssize_multidisorder",
+    "datanoack_fake_disorder",
+]
+
+[isps.other]
+name = "Diğer"
+strategies = ["split", "disorder"]
+methods = [
+    "multisplit_sni",
+    "multidisorder_midsld",
+    "fake_multisplit_badseq",
+    "fake_multidisorder_badseq",
+    "hostfakesplit_cloudflare",
+    "fake_autottl_multisplit",
+    "fake_autottl_multidisorder",
+    "fake_multisplit_md5sig",
+    "fake_multidisorder_md5sig",
+    "fakedsplit_badseq",
+    "fakeddisorder_badseq_md5",
+    "seqovl_multisplit",
+    "ttl4_fake_multisplit",
+    "wssize_multidisorder",
+    "datanoack_fake_disorder",
+]
