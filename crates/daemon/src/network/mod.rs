@@ -1,5 +1,6 @@
 pub mod dns;
 pub mod iptables;
+pub mod openvpn;
 pub mod wireguard;
 
 use crate::process;
