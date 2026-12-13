@@ -30,6 +30,12 @@ const MAX_DNS_MESSAGE: usize = 65_535;
 const TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
+pub enum DnsScope {
+    SystemWide,
+    Domains(Arc<BTreeSet<Domain>>),
+}
+
+#[derive(Clone)]
 enum Upstream {
     Doh {
         client: reqwest::Client,
@@ -47,6 +53,8 @@ impl Upstream {
         let (host, address) = match provider {
             DnsProvider::Cloudflare => ("cloudflare-dns.com", Ipv4Addr::new(1, 1, 1, 1)),
             DnsProvider::Quad9 => ("dns.quad9.net", Ipv4Addr::new(9, 9, 9, 9)),
+            DnsProvider::Google => ("dns.google", Ipv4Addr::new(8, 8, 8, 8)),
+            DnsProvider::AdGuard => ("dns.adguard-dns.com", Ipv4Addr::new(94, 140, 14, 14)),
         };
         match mode {
             DnsMode::Off => bail!("Şifreli DNS etkin değil"),
@@ -179,7 +187,7 @@ impl Dns {
         bus: &zbus::Connection,
         mode: DnsMode,
         provider: DnsProvider,
-        domains: &BTreeSet<Domain>,
+        domains: Option<&BTreeSet<Domain>>,
     ) -> Result<Self> {
         let upstream = Upstream::new(mode, provider)?;
         let manager = zbus::Proxy::new(
@@ -194,7 +202,13 @@ impl Dns {
             DnsEnvironment::ResolvedBypassed => bail!(
                 "systemd-resolved etkin ama sistem sorguları ona gitmiyor. Sistem DNS’ini kullanın veya 127.0.0.53 entegrasyonunu yapılandırın."
             ),
-            _ => bail!("Alan bazlı şifreli DNS için systemd-resolved etkin olmalı"),
+            _ => bail!("Şifreli DNS yönlendirmesi için systemd-resolved etkin olmalı"),
+        }
+        if let Some(selected) = domains {
+            ensure!(
+                !selected.is_empty(),
+                "Alan bazlı şifreli DNS için en az bir alan adı seçin"
+            );
         }
         // tcp/udp binds precede resolver changes, so an address or port conflict leaves DNS intact.
         process::run("ip", &["link", "add", LINK, "type", "dummy"]).await?;
@@ -210,22 +224,29 @@ impl Dns {
             let tcp = TcpListener::bind((ADDRESS, 53)).await?;
             let index = super::link_index(LINK).await?;
             let mut tasks = JoinSet::new();
-            let limit = Arc::new(Semaphore::new(64));
-            let domains = Arc::new(domains.clone());
+            let limit = Arc::new(Semaphore::new(96));
+            let scope = match domains {
+                Some(selected) => DnsScope::Domains(Arc::new(selected.clone())),
+                None => DnsScope::SystemWide,
+            };
             tasks.spawn(serve_udp(
                 udp,
                 upstream.clone(),
-                domains.clone(),
+                scope.clone(),
                 limit.clone(),
             ));
-            tasks.spawn(serve_tcp(tcp, upstream, domains.clone(), limit));
+            tasks.spawn(serve_tcp(tcp, upstream, scope, limit));
             let dns = vec![(libc::AF_INET, ADDRESS.octets().to_vec())];
-            let routes: Vec<_> = domains
-                .iter()
-                .map(|domain| (domain.as_str(), true))
-                .collect();
+            let default_route = domains.is_none();
+            let routes: Vec<(&str, bool)> = match domains {
+                Some(selected) => selected
+                    .iter()
+                    .map(|domain| (domain.as_str(), true))
+                    .collect(),
+                None => vec![(".", true)],
+            };
             manager
-                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, false))
+                .call::<_, _, ()>("SetLinkDefaultRoute", &(index, default_route))
                 .await?;
             // Only the local stub hop uses plain DNS. Upstream queries use the selected TLS transport.
             manager
@@ -237,6 +258,7 @@ impl Dns {
             manager
                 .call::<_, _, ()>("SetLinkDomains", &(index, routes))
                 .await?;
+            let _ = manager.call::<_, _, ()>("FlushCaches", &()).await;
             Ok(Self { tasks })
         }
         .await;
@@ -260,7 +282,7 @@ fn local_client(address: IpAddr) -> bool {
 async fn serve_udp(
     socket: Arc<UdpSocket>,
     upstream: Upstream,
-    domains: Arc<BTreeSet<Domain>>,
+    scope: DnsScope,
     limit: Arc<Semaphore>,
 ) {
     let mut buffer = vec![0; MAX_DNS_MESSAGE];
@@ -276,16 +298,18 @@ async fn serve_udp(
         let request = buffer[..size].to_vec();
         let socket = socket.clone();
         let upstream = upstream.clone();
-        let domains = domains.clone();
+        let scope = scope.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            if let Some(reply) = answer(&upstream, &domains, &request).await {
+            if let Some(reply) = answer(&upstream, &scope, &request).await {
                 let reply = if reply.len() > 1232 {
                     reply_with_code(&request, 0, true).unwrap_or_default()
                 } else {
                     reply
                 };
-                let _ = socket.send_to(&reply, peer).await;
+                if !reply.is_empty() {
+                    let _ = socket.send_to(&reply, peer).await;
+                }
             }
         });
     }
@@ -294,7 +318,7 @@ async fn serve_udp(
 async fn serve_tcp(
     socket: TcpListener,
     upstream: Upstream,
-    domains: Arc<BTreeSet<Domain>>,
+    scope: DnsScope,
     limit: Arc<Semaphore>,
 ) {
     let mut tasks = JoinSet::new();
@@ -307,14 +331,14 @@ async fn serve_tcp(
             continue;
         };
         let upstream = upstream.clone();
-        let domains = domains.clone();
+        let scope = scope.clone();
         tasks.spawn(async move {
             let _permit = permit;
             let _ = timeout(TIMEOUT * 3, async {
                 let size = stream.read_u16().await?;
                 let mut request = vec![0; usize::from(size)];
                 stream.read_exact(&mut request).await?;
-                if let Some(reply) = answer(&upstream, &domains, &request).await {
+                if let Some(reply) = answer(&upstream, &scope, &request).await {
                     stream.write_u16(reply.len() as u16).await?;
                     stream.write_all(&reply).await?;
                     stream.shutdown().await?;
@@ -326,14 +350,19 @@ async fn serve_tcp(
     }
 }
 
-async fn answer(
-    upstream: &Upstream,
-    domains: &BTreeSet<Domain>,
-    request: &[u8],
-) -> Option<Vec<u8>> {
-    let (domain, _) = question(request)?;
-    if !domains.iter().any(|selected| selected.matches(&domain)) {
-        return reply_with_code(request, 5, false);
+async fn answer(upstream: &Upstream, scope: &DnsScope, request: &[u8]) -> Option<Vec<u8>> {
+    let (raw_name, _) = raw_question(request)?;
+    match scope {
+        DnsScope::SystemWide => {}
+        DnsScope::Domains(domains) => {
+            let stripped = strip_service_labels(&raw_name);
+            let Ok(domain) = stripped.parse::<Domain>() else {
+                return reply_with_code(request, 5, false);
+            };
+            if !domains.iter().any(|selected| selected.matches(&domain)) {
+                return reply_with_code(request, 5, false);
+            }
+        }
     }
     match upstream.query(request).await {
         Ok(reply) => Some(reply),
@@ -344,7 +373,19 @@ async fn answer(
     }
 }
 
-fn question(request: &[u8]) -> Option<(Domain, usize)> {
+fn strip_service_labels(name: &str) -> &str {
+    let mut rest = name;
+    while let Some((first, tail)) = rest.split_once('.') {
+        if first.starts_with('_') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn raw_question(request: &[u8]) -> Option<(String, usize)> {
     if request.len() < 17 || request[2] & 0xf8 != 0 || request[4..6] != [0, 1] {
         return None;
     }
@@ -362,7 +403,7 @@ fn question(request: &[u8]) -> Option<(Domain, usize)> {
         let label = std::str::from_utf8(request.get(index..index + size)?).ok()?;
         if !label
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
             return None;
         }
@@ -373,11 +414,20 @@ fn question(request: &[u8]) -> Option<(Domain, usize)> {
         index += size;
     }
     request.get(index..index + 4)?;
-    Some((name.parse().ok()?, index + 4))
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, index + 4))
+}
+
+#[cfg(test)]
+fn question(request: &[u8]) -> Option<(Domain, usize)> {
+    let (name, end) = raw_question(request)?;
+    Some((strip_service_labels(&name).parse().ok()?, end))
 }
 
 fn reply_with_code(request: &[u8], code: u8, truncated: bool) -> Option<Vec<u8>> {
-    let (_, end) = question(request)?;
+    let (_, end) = raw_question(request)?;
     let mut reply = request[..end].to_vec();
     reply[2] = 0x80 | (request[2] & 1) | if truncated { 2 } else { 0 };
     reply[3] = 0x80 | code;
@@ -391,7 +441,7 @@ pub async fn cleanup() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Upstream, answer, question, reply_with_code};
+    use super::{DnsScope, Upstream, answer, question, reply_with_code};
     use spodpi_core::domain::Domain;
     use std::{collections::BTreeSet, sync::Arc};
     use tokio_rustls::{
@@ -411,6 +461,10 @@ mod tests {
 
     const DNS_QUERY: &[u8] =
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07discord\x03com\x00\x00\x01\x00\x01";
+    const OTHER_QUERY: &[u8] =
+        b"\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07wattpad\x03com\x00\x00\x01\x00\x01";
+    const SVCB_QUERY: &[u8] =
+        b"\x9a\xbc\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04_443\x06_https\x07discord\x03com\x00\x00\x41\x00\x01";
 
     fn dot(fixture: &tls::Fixture, trusted: bool) -> Upstream {
         let mut roots = RootCertStore::empty();
@@ -437,7 +491,11 @@ mod tests {
     async fn local_doh_and_dot_respect_scope_and_tls_trust() {
         let http = tls::Fixture::spawn("http");
         let tcp = tls::Fixture::spawn("dot");
-        let selected = BTreeSet::from(["discord.com".parse::<Domain>().unwrap()]);
+        let selected = DnsScope::Domains(Arc::new(BTreeSet::from([
+            "discord.com".parse::<Domain>().unwrap()
+        ])));
+        let empty = DnsScope::Domains(Arc::new(BTreeSet::new()));
+        let system = DnsScope::SystemWide;
         let doh = |trusted| Upstream::Doh {
             client: http.client(trusted),
             url: "https://github.com/dns-query".into(),
@@ -449,13 +507,18 @@ mod tests {
             let reply = answer(&good, &selected, DNS_QUERY).await.unwrap();
             assert_eq!(reply[0..2], DNS_QUERY[0..2]);
             assert_eq!(reply[3] & 0x0f, 0);
+            let svcb_reply = answer(&good, &selected, SVCB_QUERY).await.unwrap();
+            assert_eq!(svcb_reply[3] & 0x0f, 0);
+            assert_eq!(answer(&good, &empty, DNS_QUERY).await.unwrap()[3] & 0x0f, 5);
             assert_eq!(
-                answer(&good, &BTreeSet::new(), DNS_QUERY).await.unwrap()[3] & 0x0f,
+                answer(&good, &selected, OTHER_QUERY).await.unwrap()[3] & 0x0f,
                 5
             );
+            let system_reply = answer(&good, &system, OTHER_QUERY).await.unwrap();
+            assert_eq!(system_reply[3] & 0x0f, 0);
             assert!(bad.query(DNS_QUERY).await.is_err());
             println!(
-                "{name}: trusted TLS accepted, unselected name refused, untrusted CA rejected"
+                "{name}: trusted TLS accepted, system-wide and SVCB resolved, unselected name refused, untrusted CA rejected"
             );
         }
     }
@@ -464,6 +527,7 @@ mod tests {
     fn only_one_uncompressed_question_and_its_name_are_used() {
         let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07discord\x03com\x00\x00\x01\x00\x01";
         assert_eq!(question(query).unwrap().0.as_str(), "discord.com");
+        assert_eq!(question(SVCB_QUERY).unwrap().0.as_str(), "discord.com");
         assert_eq!(
             &reply_with_code(query, 2, false).unwrap()[..4],
             &[0x12, 0x34, 0x81, 0x82]
