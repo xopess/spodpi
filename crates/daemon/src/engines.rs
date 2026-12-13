@@ -23,6 +23,10 @@ const PROBE_TABLE: &str = "spodpi_probe";
 const DESYNC_MARK: &str = "0x40000000";
 pub const OVPN_OUTER_MARK: &str = "0x00080000";
 const BYPASS_MASK: &str = "0x40080000";
+const TCP_PORTS_NFT: &str = "80, 443, 2053, 2083, 2087, 2096, 8080, 8443, 8880";
+const TCP_PORTS_NFQWS: &str = "80,443,2053,2083,2087,2096,8080,8443,8880";
+const VOICE_UDP_PORTS_NFT: &str = "3478-3479, 19294-19344, 50000-65535";
+const VOICE_UDP_PORTS_NFQWS: &str = "3478-3479,19294-19344,50000-65535";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -288,8 +292,15 @@ impl Engine for Zapret {
                     "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK} == 0 udp dport 443 ct original packets 1-6 queue num {queue} bypass\n"
                 ),
             };
+            let discord_voice_rule = if needs_discord_voice(&config) {
+                format!(
+                    "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK} == 0 udp dport {{ {VOICE_UDP_PORTS_NFT} }} ct original packets 1-6 queue num {queue} bypass\n"
+                )
+            } else {
+                String::new()
+            };
             let batch = format!(
-                "create table inet {table}\nadd chain inet {table} spodpi_owned\nadd chain inet {table} output {{ type filter hook output priority mangle; policy accept; }}\nadd rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK} == 0 tcp dport {{ 80, 443 }} ct original packets 1-12 queue num {queue} bypass\n{quic_rule}"
+                "create table inet {table}\nadd chain inet {table} spodpi_owned\nadd chain inet {table} output {{ type filter hook output priority mangle; policy accept; }}\nadd rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK} == 0 tcp dport {{ {TCP_PORTS_NFT} }} ct original packets 1-12 queue num {queue} bypass\n{quic_rule}{discord_voice_rule}"
             );
             process::nft_batch(&batch).await
         }
@@ -595,11 +606,20 @@ fn ciadpi_method_args(config: &EngineConfig<'_>) -> &'static [&'static str] {
     }
 }
 
+fn needs_discord_voice(config: &EngineConfig<'_>) -> bool {
+    config.scope == Scope::Host
+        && (config.unfiltered
+            || config
+                .domains
+                .iter()
+                .any(|domain| domain.as_str() == "discord.com"))
+}
+
 pub fn nfqws_command_args(config: &EngineConfig<'_>, list: Option<&str>) -> Vec<String> {
     let mut args = vec![
         format!("--qnum={}", config.scope.queue()),
         "--user=spodpi".into(),
-        "--filter-tcp=80,443".into(),
+        format!("--filter-tcp={TCP_PORTS_NFQWS}"),
         "--filter-l7=http,tls".into(),
         format!("--dpi-desync-fwmark={DESYNC_MARK}"),
     ];
@@ -626,6 +646,16 @@ pub fn nfqws_command_args(config: &EngineConfig<'_>, list: Option<&str>) -> Vec<
         if let Some(list) = list {
             args.push(format!("--hostlist={list}"));
         }
+    }
+    if needs_discord_voice(config) {
+        args.extend([
+            "--new".into(),
+            format!("--filter-udp={VOICE_UDP_PORTS_NFQWS}"),
+            "--filter-l7=discord,stun".into(),
+            "--dpi-desync=fake".into(),
+            "--dpi-desync-repeats=6".into(),
+            format!("--dpi-desync-fwmark={DESYNC_MARK}"),
+        ]);
     }
     args
 }
@@ -803,6 +833,8 @@ mod tests {
             );
             assert!(args.iter().any(|arg| arg.starts_with("--dpi-desync=")));
             assert!(args.iter().any(|arg| arg == "--filter-udp=443"));
+            assert!(args.iter().any(|arg| arg == "--filter-udp=3478-3479,19294-19344,50000-65535"));
+            assert!(args.iter().any(|arg| arg == "--filter-l7=discord,stun"));
         }
     }
 

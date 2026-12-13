@@ -2,13 +2,13 @@
 
 Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünmüş yönlendirme sunan, Türkçe arayüzlü bir uygulamadır. GTK4/libadwaita arayüzü normal kullanıcı yetkisiyle çalışır. Ağ kurallarını ayrı bir systemd servisi yönetir ve yönetici onayı gereken işlemlerde polkit kullanır. Spodpi telemetri göndermez.
 
-**Güncel kararlı sürüm 0.2.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v0.2.0) · [Sorun giderme](#sorun-giderme)
+**Güncel kararlı sürüm 0.2.1** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v0.2.1) · [Sorun giderme](#sorun-giderme)
 
 ## Özellikler
 
 | Özellik | Ne işe yarar |
 | --- | --- |
-| **Zapret / nfqws** | TCP 80 ve 443 üzerindeki HTTP/TLS trafiğine ve tarayıcı QUIC bağlantılarına, bölünmüş tünelleme ayarına göre seçili alan adlarında veya sistem genelinde ISS’ye özel 14–15 farklı DPI aşma yöntemi uygular. |
+| **Zapret / nfqws** | TCP HTTP/TLS/WSS (80, 443, 2053, 2083, 2087, 2096, 8080, 8443, 8880), tarayıcı QUIC ve Discord/STUN/WebRTC ses UDP (3478–3479, 19294–19344, 50000–65535) trafiğine ISS’ye özel 14–15 farklı DPI aşma yöntemi uygular. |
 | **ByeDPI / ciadpi** | SOCKS5 destekleyen uygulamaları yerel bir proxy üzerinden çalıştırır. UDP desteği istemcinin SOCKS5 UDP ASSOCIATE davranışına bağlıdır. |
 | **Şifreli DNS** | systemd-resolved üzerinden bölünmüş modda seçili alanları, sistem genelinde ise tüm DNS sorgularını Cloudflare, Quad9, Google veya AdGuard’a DoH ya da DoT ile yönlendirir. |
 | **WireGuard** | Seçili alanların çözümlenen IP adreslerini ayrı bir tünele yönlendirir. Aynı CDN IP’sini paylaşan siteler de bu rotayı kullanabilir. |
@@ -20,24 +20,24 @@ Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünm
 
 Yayımlanan paketler **Linux x86_64** ve **glibc 2.39 veya üzeri** içindir. Spodpi systemd, D-Bus, polkit ve bir grafik kimlik doğrulama ajanı kullanır. Arayüz için GTK4 ve libadwaita, Zapret için nftables gerekir. Şifreli DNS için systemd-resolved, WireGuard için wireguard-tools gerekir.
 
-[0.2.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v0.2.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
+[0.2.1 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v0.2.1) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
 
 ### Debian ve Ubuntu
 
 ```sh
-sudo apt install ./spodpi_0.2.0-1_amd64.deb
+sudo apt install ./spodpi_0.2.1-1_amd64.deb
 ```
 
 Paket arayüzü, daemon’u ve masaüstü girdisini kurar. Uygulama menüsünde **Spodpi** diye arayın. Daha eski glibc kullanan dağıtımlarda paketi hedef dağıtımda yeniden derleyin.
 
 ### AppImage ve ayrı daemon
 
-Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-0.2.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
+Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-0.2.1-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
 
 ```sh
-tar -xzf spodpi-daemon-0.2.0-linux-x86_64.tar.gz
+tar -xzf spodpi-daemon-0.2.1-linux-x86_64.tar.gz
 (
-  cd spodpi-daemon-0.2.0-linux-x86_64
+  cd spodpi-daemon-0.2.1-linux-x86_64
   sudo env SPODPI_RELEASE_DIR="$PWD/bin" sh packaging/install.sh daemon
 )
 chmod +x Spodpi-x86_64.AppImage
@@ -57,7 +57,7 @@ FUSE kullanılamıyorsa `APPIMAGE_EXTRACT_AND_RUN=1 ./Spodpi-x86_64.AppImage` il
 Rust 1.100.1 ile doğrulandı. Dağıtımınızın çalışma zamanı bağımlılıklarını da yükleyin.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/xopess/spodpi.git
+git clone --branch v0.2.1 https://github.com/xopess/spodpi.git
 cd spodpi
 cargo build --locked --release --workspace
 sudo sh packaging/install.sh install
