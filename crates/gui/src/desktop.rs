@@ -9,16 +9,17 @@ use adw::{
     gtk::{self, prelude::*},
     prelude::*,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use spodpi_core::{
-    config::{DnsMode, DnsProvider, EngineKind, Strategy},
+    config::{DnsMode, DnsProvider, DpiMethod, QuicMode, Strategy, TrafficMode},
     domain::Domain,
-    ipc::{DnsEnvironment, Status},
+    ipc::{DnsEnvironment, OpenvpnConfigRequest, Status},
     profiles::Catalog,
 };
 use std::{
     cell::{Cell, RefCell},
     future::Future,
+    path::Path,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -90,22 +91,39 @@ pub struct Desktop {
     strategy_pending: Cell<bool>,
     tray_available: Cell<bool>,
     tray_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    filling_catalog: Cell<bool>,
+    filling_methods: Cell<bool>,
+    filling_vpn: Cell<bool>,
     toast: adw::ToastOverlay,
     state_label: gtk::Label,
     status_detail: gtk::Label,
     window_lifecycle: gtk::Label,
     toggle: gtk::Button,
+    split_switch: gtk::Switch,
+    split_notice: gtk::Label,
+    split_apply: gtk::Button,
+    apps_section: gtk::Box,
     service_list: gtk::ListBox,
     domain_list: gtk::ListBox,
     apps_list: gtk::ListBox,
     strategy_choice: gtk::DropDown,
+    dpi_method_choice: gtk::DropDown,
+    quic_choice: gtk::DropDown,
+    strategy_apply: gtk::Button,
     isp_choice: gtk::DropDown,
     find: gtk::Button,
     cancel: gtk::Button,
     progress: gtk::Label,
+    wireguard_check: gtk::CheckButton,
+    openvpn_check: gtk::CheckButton,
+    openvpn_status: gtk::Label,
+    openvpn_save: gtk::Button,
+    openvpn_remove: gtk::Button,
     restore: gtk::Button,
     dns_choice: gtk::DropDown,
+    dns_apply: gtk::Button,
     dns_notice: gtk::Label,
+    dns_system_warning: gtk::Label,
     autostart: gtk::CheckButton,
     autostart_save: gtk::Button,
     autostart_dirty: Cell<bool>,
@@ -116,15 +134,21 @@ pub struct Desktop {
 impl Desktop {
     fn build(
         application: &adw::Application,
-        preferences: Preferences,
+        mut preferences: Preferences,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Rc<Self> {
         let strings = Strings::new();
+        if preferences.profile.traffic_mode == TrafficMode::Legacy {
+            preferences.profile.traffic_mode = TrafficMode::Split;
+        }
+        if preferences.profile.wireguard && preferences.profile.openvpn {
+            preferences.profile.openvpn = false;
+        }
         let window = adw::ApplicationWindow::builder()
             .application(application)
             .title(strings.get("window"))
-            .default_width(920)
-            .default_height(640)
+            .default_width(960)
+            .default_height(680)
             .build();
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new(&strings.get("window"), "");
@@ -142,7 +166,7 @@ impl Desktop {
             .build();
         let sidebar = gtk::StackSidebar::builder()
             .stack(&stack)
-            .width_request(200)
+            .width_request(210)
             .build();
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.set_vexpand(true);
@@ -168,9 +192,24 @@ impl Desktop {
         window_lifecycle.add_css_class("dim-label");
         status_page.append(&window_lifecycle);
 
-        let domains = page(&stack, &strings, "domains");
+        let split = page(&stack, &strings, "split-tunnel");
+        let split_switch = gtk::Switch::builder()
+            .valign(gtk::Align::Center)
+            .active(preferences.profile.traffic_mode == TrafficMode::Split)
+            .sensitive(false)
+            .build();
+        split.append(&row(&strings.get("split-enabled"), &split_switch));
+        let split_notice = label("");
+        split.append(&split_notice);
+        let split_apply = button(&strings, "split-apply");
+        split_apply.set_sensitive(false);
+        split_apply.set_visible(false);
+        split.append(&split_apply);
+        let domain_heading = label(&strings.get("domains"));
+        domain_heading.add_css_class("title-3");
+        split.append(&domain_heading);
         let service_list = list();
-        domains.append(&service_list);
+        split.append(&service_list);
         let domain_input = gtk::Entry::builder()
             .placeholder_text(strings.get("domain-example"))
             .hexpand(true)
@@ -178,11 +217,14 @@ impl Desktop {
         let domain_add = button(&strings, "add");
         let field = row(&strings.get("custom"), &domain_input);
         field.append(&domain_add);
-        domains.append(&field);
+        split.append(&field);
         let domain_list = list();
-        domains.append(&domain_list);
+        split.append(&domain_list);
 
-        let apps = page(&stack, &strings, "apps");
+        let apps = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let apps_heading = label(&strings.get("apps"));
+        apps_heading.add_css_class("title-3");
+        apps.append(&apps_heading);
         apps.append(&label(&strings.get("apps-detail")));
         apps.append(&label(&strings.get("apps-udp-detail")));
         let apps_list = list();
@@ -203,22 +245,36 @@ impl Desktop {
         apps.append(&label(&strings.get("app-args")));
         apps.append(&arguments);
         apps.append(&app_add);
+        split.append(&apps);
 
         let strategy = page(&stack, &strings, "strategy");
-        let engine = dropdown(
-            &strings,
-            &["engine-zapret", "engine-bye"],
-            preferences.profile.engine as u32,
-        );
         let isp_choice = gtk::DropDown::from_strings(&[]);
         let strategy_choice = dropdown(
             &strings,
             &["strategy-split", "strategy-disorder"],
             preferences.profile.strategy as u32,
         );
-        strategy.append(&row(&strings.get("engine"), &engine));
+        let dpi_method_choice = gtk::DropDown::from_strings(&[]);
+        let quic_choice = dropdown(
+            &strings,
+            &["quic-block", "quic-desync", "quic-off"],
+            preferences.profile.quic_mode as u32,
+        );
         strategy.append(&row(&strings.get("isp"), &isp_choice));
+        strategy.append(&row(&strings.get("dpi-method"), &dpi_method_choice));
+        let method_hint = label(&strings.get("dpi-method-hint"));
+        method_hint.add_css_class("dim-label");
+        strategy.append(&method_hint);
         strategy.append(&row(&strings.get("strategy-mode"), &strategy_choice));
+        strategy.append(&row(&strings.get("quic-mode"), &quic_choice));
+        let quic_hint = label(&strings.get("quic-detail"));
+        quic_hint.add_css_class("dim-label");
+        strategy.append(&quic_hint);
+        let strategy_apply = button(&strings, "strategy-apply");
+        strategy_apply.add_css_class("suggested-action");
+        strategy_apply.set_visible(false);
+        strategy_apply.set_sensitive(false);
+        strategy.append(&strategy_apply);
         let find = button(&strings, "discover");
         let cancel = button(&strings, "cancel");
         cancel.set_sensitive(false);
@@ -229,10 +285,50 @@ impl Desktop {
         let progress = label("");
         strategy.append(&progress);
         strategy.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let wireguard = gtk::CheckButton::with_label(&strings.get("wireguard"));
-        wireguard.set_active(preferences.profile.wireguard);
-        strategy.append(&wireguard);
+        let wireguard_check = gtk::CheckButton::with_label(&strings.get("wireguard"));
+        wireguard_check.set_active(preferences.profile.wireguard);
+        strategy.append(&wireguard_check);
         strategy.append(&label(&strings.get("wireguard-detail")));
+
+        let openvpn_page = page(&stack, &strings, "openvpn");
+        let openvpn_check = gtk::CheckButton::with_label(&strings.get("openvpn-enable"));
+        openvpn_check.set_active(preferences.profile.openvpn);
+        openvpn_page.append(&openvpn_check);
+        openvpn_page.append(&label(&strings.get("openvpn-detail")));
+        let openvpn_status = label(&strings.get("openvpn-none"));
+        openvpn_status.add_css_class("dim-label");
+        openvpn_page.append(&openvpn_status);
+        openvpn_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let ovpn_path = gtk::Entry::builder()
+            .placeholder_text(strings.get("openvpn-file-placeholder"))
+            .hexpand(true)
+            .build();
+        let ovpn_browse = button(&strings, "openvpn-browse");
+        let ovpn_file_row = row(&strings.get("openvpn-file"), &ovpn_path);
+        ovpn_file_row.append(&ovpn_browse);
+        openvpn_page.append(&ovpn_file_row);
+        let ovpn_user = gtk::Entry::builder()
+            .placeholder_text(strings.get("openvpn-username"))
+            .hexpand(true)
+            .build();
+        openvpn_page.append(&row(&strings.get("openvpn-username"), &ovpn_user));
+        let ovpn_pass = gtk::PasswordEntry::builder()
+            .placeholder_text(strings.get("openvpn-password"))
+            .show_peek_icon(true)
+            .hexpand(true)
+            .build();
+        openvpn_page.append(&row(&strings.get("openvpn-password"), &ovpn_pass));
+        let ovpn_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let openvpn_save = button(&strings, "openvpn-save");
+        openvpn_save.add_css_class("suggested-action");
+        let openvpn_remove = button(&strings, "openvpn-remove");
+        openvpn_remove.set_sensitive(false);
+        ovpn_actions.append(&openvpn_save);
+        ovpn_actions.append(&openvpn_remove);
+        openvpn_page.append(&ovpn_actions);
+        let ovpn_security = label(&strings.get("openvpn-security"));
+        ovpn_security.add_css_class("dim-label");
+        openvpn_page.append(&ovpn_security);
 
         let dns = page(&stack, &strings, "dns");
         let dns_choice = dropdown(
@@ -240,15 +336,33 @@ impl Desktop {
             &["dns-off", "dns-doh", "dns-dot"],
             preferences.profile.dns as u32,
         );
-        let provider = gtk::DropDown::from_strings(&["Cloudflare", "Quad9"]);
+        let provider = gtk::DropDown::from_strings(&[
+            "Cloudflare (1.1.1.1)",
+            "Quad9 (9.9.9.9)",
+            "Google (8.8.8.8)",
+            "AdGuard (94.140.14.14)",
+        ]);
         provider.set_selected(preferences.profile.dns_provider as u32);
         dns.append(&row(&strings.get("dns-mode"), &dns_choice));
         dns.append(&row(&strings.get("provider"), &provider));
+        let dns_system_warning = label(&strings.get("dns-off-system-warning"));
+        dns_system_warning.set_visible(
+            preferences.profile.traffic_mode == TrafficMode::System
+                && preferences.profile.dns == DnsMode::Off,
+        );
+        dns.append(&dns_system_warning);
         let dns_notice = label(&strings.get("dns-environment-unknown"));
         dns.append(&dns_notice);
+        let dns_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let dns_apply = button(&strings, "dns-apply");
+        dns_apply.add_css_class("suggested-action");
+        dns_apply.set_visible(false);
+        dns_apply.set_sensitive(false);
         let restore = button(&strings, "restore-dns");
         restore.set_sensitive(false);
-        dns.append(&restore);
+        dns_actions.append(&dns_apply);
+        dns_actions.append(&restore);
+        dns.append(&dns_actions);
 
         let log_page = page(&stack, &strings, "logs");
         let refresh = button(&strings, "refresh");
@@ -289,22 +403,39 @@ impl Desktop {
             strategy_pending: Cell::new(false),
             tray_available: Cell::new(false),
             tray_task: RefCell::new(None),
+            filling_catalog: Cell::new(false),
+            filling_methods: Cell::new(false),
+            filling_vpn: Cell::new(false),
             toast,
             state_label,
             status_detail,
             window_lifecycle,
             toggle,
+            split_switch,
+            split_notice,
+            split_apply,
+            apps_section: apps,
             service_list,
             domain_list,
             apps_list,
             strategy_choice,
+            dpi_method_choice,
+            quic_choice,
+            strategy_apply,
             isp_choice,
             find,
             cancel,
             progress,
+            wireguard_check,
+            openvpn_check,
+            openvpn_status,
+            openvpn_save,
+            openvpn_remove,
             restore,
             dns_choice,
+            dns_apply,
             dns_notice,
+            dns_system_warning,
             autostart,
             autostart_save,
             autostart_dirty: Cell::new(false),
@@ -314,6 +445,7 @@ impl Desktop {
         ui.draw_catalog();
         ui.draw_domains();
         ui.draw_apps();
+        ui.render_split(&Status::default());
 
         let weak = Rc::downgrade(&ui);
         ui.toggle.connect_clicked(move |_| {
@@ -349,6 +481,7 @@ impl Desktop {
             ui.preferences.borrow_mut().apps.push(App {
                 name,
                 executable,
+                selected: true,
                 arguments: args
                     .lines()
                     .filter(|line| !line.is_empty())
@@ -363,31 +496,111 @@ impl Desktop {
         });
 
         let weak = Rc::downgrade(&ui);
-        engine.connect_selected_notify(move |choice| {
-            if let Some(ui) = weak.upgrade() {
-                ui.preferences.borrow_mut().profile.engine = if choice.selected() == 0 {
-                    EngineKind::Zapret
-                } else {
-                    EngineKind::ByeDpi
-                };
+        ui.split_switch.connect_active_notify(move |switch| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mode = if switch.is_active() {
+                TrafficMode::Split
+            } else {
+                TrafficMode::System
+            };
+            let previous = ui.preferences.borrow().profile.traffic_mode;
+            if previous == mode {
+                return;
+            }
+            ui.set_traffic_mode(mode);
+            ui.update_dns_warning();
+            if ui.status.borrow().active {
+                ui.action(UiAction::ChangeTrafficMode(previous));
+            } else {
                 ui.save();
             }
         });
         let weak = Rc::downgrade(&ui);
-        ui.isp_choice.connect_selected_notify(move |choice| {
+        ui.split_apply.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
-                let id = ui
-                    .catalog
-                    .borrow()
-                    .isps
-                    .keys()
-                    .nth(choice.selected() as usize)
-                    .cloned();
-                if let Some(id) = id {
-                    ui.preferences.borrow_mut().profile.isp = id;
-                    ui.save();
-                }
+                ui.action(UiAction::Start);
             }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.strategy_apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.action(UiAction::Start);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.dns_apply.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.action(UiAction::Start);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.isp_choice.connect_selected_notify(move |choice| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.filling_catalog.get() {
+                return;
+            }
+            let selected_isp = {
+                let catalog = ui.catalog.borrow();
+                catalog
+                    .isps
+                    .iter()
+                    .nth(choice.selected() as usize)
+                    .map(|(id, isp)| {
+                        (
+                            id.clone(),
+                            isp.available_methods().first().copied(),
+                            isp.available_methods().to_vec(),
+                        )
+                    })
+            };
+            if let Some((id, recommended, methods)) = selected_isp {
+                {
+                    let mut prefs = ui.preferences.borrow_mut();
+                    prefs.profile.isp = id;
+                    let keep = prefs
+                        .profile
+                        .dpi_method
+                        .is_some_and(|current| methods.contains(&current));
+                    if !keep {
+                        prefs.profile.dpi_method = recommended;
+                    }
+                    if let Some(method) = prefs.profile.dpi_method {
+                        prefs.profile.strategy = method.fallback_strategy();
+                    }
+                }
+                let strategy_idx = ui.preferences.borrow().profile.strategy as u32;
+                ui.strategy_choice.set_selected(strategy_idx);
+                ui.refresh_dpi_methods();
+                ui.save();
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.dpi_method_choice.connect_selected_notify(move |choice| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.filling_methods.get() {
+                return;
+            }
+            let selected = choice.selected() as usize;
+            let method = if selected == 0 {
+                None
+            } else {
+                let isp_id = ui.preferences.borrow().profile.isp.clone();
+                let catalog = ui.catalog.borrow();
+                catalog
+                    .isps
+                    .get(&isp_id)
+                    .or_else(|| catalog.isps.get("other"))
+                    .and_then(|isp| isp.available_methods().get(selected - 1).copied())
+            };
+            let mut prefs = ui.preferences.borrow_mut();
+            prefs.profile.dpi_method = method;
+            if let Some(method) = method {
+                prefs.profile.strategy = method.fallback_strategy();
+            }
+            let strategy_idx = prefs.profile.strategy as u32;
+            drop(prefs);
+            ui.strategy_choice.set_selected(strategy_idx);
+            ui.save();
         });
         let weak = Rc::downgrade(&ui);
         ui.strategy_choice.connect_selected_notify(move |choice| {
@@ -396,6 +609,17 @@ impl Desktop {
                     Strategy::Split
                 } else {
                     Strategy::Disorder
+                };
+                ui.save();
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.quic_choice.connect_selected_notify(move |choice| {
+            if let Some(ui) = weak.upgrade() {
+                ui.preferences.borrow_mut().profile.quic_mode = match choice.selected() {
+                    1 => QuicMode::Desync,
+                    2 => QuicMode::Off,
+                    _ => QuicMode::Block,
                 };
                 ui.save();
             }
@@ -413,10 +637,107 @@ impl Desktop {
             }
         });
         let weak = Rc::downgrade(&ui);
-        wireguard.connect_toggled(move |check| {
+        ui.wireguard_check.connect_toggled(move |check| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.filling_vpn.get() {
+                return;
+            }
+            let active = check.is_active();
+            if active && ui.openvpn_check.is_active() {
+                ui.filling_vpn.set(true);
+                ui.openvpn_check.set_active(false);
+                ui.filling_vpn.set(false);
+                ui.preferences.borrow_mut().profile.openvpn = false;
+            }
+            ui.preferences.borrow_mut().profile.wireguard = active;
+            ui.save();
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.openvpn_check.connect_toggled(move |check| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.filling_vpn.get() {
+                return;
+            }
+            let active = check.is_active();
+            if active && ui.wireguard_check.is_active() {
+                ui.filling_vpn.set(true);
+                ui.wireguard_check.set_active(false);
+                ui.filling_vpn.set(false);
+                ui.preferences.borrow_mut().profile.wireguard = false;
+            }
+            ui.preferences.borrow_mut().profile.openvpn = active;
+            ui.save();
+        });
+
+        let weak = Rc::downgrade(&ui);
+        let path_entry = ovpn_path.clone();
+        ovpn_browse.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("OpenVPN (*.ovpn, *.conf)"));
+            filter.add_pattern("*.ovpn");
+            filter.add_pattern("*.conf");
+            let chooser = gtk::FileChooserNative::new(
+                Some(&ui.strings.get("openvpn-file")),
+                Some(&ui.window),
+                gtk::FileChooserAction::Open,
+                None,
+                None,
+            );
+            chooser.add_filter(&filter);
+            let entry = path_entry.clone();
+            chooser.connect_response(move |dialog, response| {
+                if response == gtk::ResponseType::Accept
+                    && let Some(file) = dialog.file()
+                    && let Some(path) = file.path()
+                {
+                    entry.set_text(&path.to_string_lossy());
+                }
+                dialog.destroy();
+            });
+            chooser.show();
+        });
+
+        let weak = Rc::downgrade(&ui);
+        let path_entry = ovpn_path;
+        let user_entry = ovpn_user;
+        let pass_entry = ovpn_pass;
+        ui.openvpn_save.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let raw_path = path_entry.text().trim().to_owned();
+            if raw_path.is_empty() {
+                ui.notify("Lütfen bir .ovpn profil dosyası seçin.");
+                return;
+            }
+            let path = Path::new(&raw_path);
+            let contents = match std::fs::read_to_string(path)
+                .with_context(|| format!("{} okunamadı", path.display()))
+            {
+                Ok(data) => data,
+                Err(error) => {
+                    ui.notify(&error.to_string());
+                    return;
+                }
+            };
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("profil.ovpn")
+                .to_owned();
+            let request = OpenvpnConfigRequest {
+                name,
+                config: contents,
+                username: user_entry.text().trim().to_owned(),
+                password: pass_entry.text().to_string(),
+            };
+            pass_entry.set_text("");
+            ui.save_openvpn(request);
+        });
+
+        let weak = Rc::downgrade(&ui);
+        ui.openvpn_remove.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.preferences.borrow_mut().profile.wireguard = check.is_active();
-                ui.save();
+                ui.action(UiAction::RemoveOpenvpn);
             }
         });
 
@@ -428,16 +749,18 @@ impl Desktop {
                     2 => DnsMode::Dot,
                     _ => DnsMode::Off,
                 };
+                ui.update_dns_warning();
                 ui.save();
             }
         });
         let weak = Rc::downgrade(&ui);
         provider.connect_selected_notify(move |choice| {
             if let Some(ui) = weak.upgrade() {
-                ui.preferences.borrow_mut().profile.dns_provider = if choice.selected() == 0 {
-                    DnsProvider::Cloudflare
-                } else {
-                    DnsProvider::Quad9
+                ui.preferences.borrow_mut().profile.dns_provider = match choice.selected() {
+                    1 => DnsProvider::Quad9,
+                    2 => DnsProvider::Google,
+                    3 => DnsProvider::AdGuard,
+                    _ => DnsProvider::Cloudflare,
                 };
                 ui.save();
             }
@@ -570,6 +893,13 @@ impl Desktop {
                     Ok(status) => {
                         if !was_ready {
                             ui.refresh_catalog();
+                            if status.active
+                                && status.can_stop
+                                && let Some(mode @ (TrafficMode::Split | TrafficMode::System)) =
+                                    status.traffic_mode
+                            {
+                                ui.set_traffic_mode(mode);
+                            }
                         }
                         ui.render_status(status);
                     }
@@ -580,15 +910,27 @@ impl Desktop {
                         ui.find.set_sensitive(false);
                         ui.cancel.set_sensitive(false);
                         ui.restore.set_sensitive(false);
+                        ui.strategy_apply.set_visible(false);
+                        ui.dns_apply.set_visible(false);
+                        ui.openvpn_save.set_sensitive(false);
+                        ui.openvpn_remove.set_sensitive(false);
                         ui.autostart.set_sensitive(false);
                         ui.autostart_save.set_sensitive(false);
                         ui.window_lifecycle.set_label("");
                         ui.dns_notice
                             .set_label(&ui.strings.get("dns-environment-unknown"));
                         ui.status.replace(Status::default());
+                        ui.render_split(&ui.status.borrow());
                     }
                 }
             },
+        );
+    }
+
+    fn update_dns_warning(&self) {
+        let prefs = self.preferences.borrow();
+        self.dns_system_warning.set_visible(
+            prefs.profile.traffic_mode == TrafficMode::System && prefs.profile.dns == DnsMode::Off,
         );
     }
 
@@ -604,6 +946,8 @@ impl Desktop {
     }
 
     fn render_status(&self, status: Status) {
+        self.render_split(&status);
+        self.update_dns_warning();
         let dns_key = match status.dns_environment {
             DnsEnvironment::Unknown => "dns-environment-unknown",
             DnsEnvironment::ResolvedStub => "dns-resolved-stub",
@@ -616,14 +960,31 @@ impl Desktop {
         let text = if status.active { "on" } else { "off" };
         self.state_label.set_label(&self.strings.get(text));
         let mut details = Vec::new();
+        if status.active {
+            match status.traffic_mode {
+                Some(TrafficMode::Split) => details.push(self.strings.get("split-active")),
+                Some(TrafficMode::System) => details.push(self.strings.get("system-active")),
+                _ => (),
+            }
+            if let Some(method) = self.preferences.borrow().profile.dpi_method {
+                details.push(format!("DPI yöntemi · {}", method.label()));
+            }
+        }
         if let Some(port) = status.proxy_port {
             details.push(format!("SOCKS5 · 127.0.0.1:{port}"));
         }
         if status.dns_active {
-            details.push("Şifreli DNS etkin".to_owned());
+            details.push(if status.traffic_mode == Some(TrafficMode::System) {
+                "Şifreli DNS etkin · Sistem geneli".to_owned()
+            } else {
+                "Şifreli DNS etkin · Seçili alanlar".to_owned()
+            });
         }
         if status.wireguard_active {
             details.push("WireGuard etkin".to_owned());
+        }
+        if status.openvpn_active {
+            details.push("OpenVPN etkin".to_owned());
         }
         if status.active && !status.can_stop {
             details.push(self.strings.get("other-session"));
@@ -632,6 +993,36 @@ impl Desktop {
             details.push(error.clone());
         }
         self.status_detail.set_label(&details.join("\n"));
+
+        match &status.openvpn_profile {
+            Some(name) => {
+                let auth_note = if status.openvpn_has_auth {
+                    " · Kimlik bilgisi kayıtlı"
+                } else {
+                    ""
+                };
+                let active_note = if status.openvpn_active {
+                    " · Bağlı"
+                } else {
+                    ""
+                };
+                self.openvpn_status
+                    .set_label(&format!("Kayıtlı profil: {name}{auth_note}{active_note}"));
+            }
+            None => self.openvpn_status.set_label(&self.strings.get("openvpn-none")),
+        }
+        self.openvpn_save.set_sensitive(!self.acting.get());
+        self.openvpn_remove.set_sensitive(
+            status.openvpn_profile.is_some() && !status.openvpn_active && !self.acting.get(),
+        );
+
+        let can_reapply =
+            status.active && status.can_stop && !status.testing && !self.acting.get();
+        self.strategy_apply.set_visible(status.active && status.can_stop);
+        self.strategy_apply.set_sensitive(can_reapply);
+        self.dns_apply.set_visible(status.active && status.can_stop);
+        self.dns_apply.set_sensitive(can_reapply);
+
         self.toggle.set_label(
             &self
                 .strings
@@ -639,20 +1030,24 @@ impl Desktop {
         );
         self.toggle.set_sensitive(
             !self.acting.get()
-                && (!status.active || status.can_stop)
+                && (if status.active {
+                    status.can_stop
+                } else {
+                    status.traffic_mode.is_some()
+                })
                 && (!status.testing || status.active),
         );
         self.restore
             .set_sensitive(status.dns_active && status.can_stop && !self.acting.get());
         self.find
-            .set_sensitive(!status.testing && !self.acting.get());
+            .set_sensitive(status.traffic_mode.is_some() && !status.testing && !self.acting.get());
         self.cancel
             .set_sensitive(status.testing && !self.acting.get());
         self.render_window_lifecycle(status.boot_autostart.is_some());
         self.autostart
             .set_sensitive(status.boot_autostart.is_some());
         self.autostart_save
-            .set_sensitive(status.boot_autostart.is_some());
+            .set_sensitive(status.boot_autostart.is_some() && status.traffic_mode.is_some());
         if let Some(enabled) = status.boot_autostart
             && !self.autostart_dirty.get()
         {
@@ -666,7 +1061,14 @@ impl Desktop {
                 status.tested, status.candidate_count
             ));
         } else if self.strategy_pending.replace(false) {
-            if let Some(strategy) = status.recommendation {
+            if let Some(method) = status.recommended_method {
+                self.apply_recommended_method(method);
+                self.progress.set_label(&format!(
+                    "{}: {}",
+                    self.strings.get("recommendation"),
+                    method.label()
+                ));
+            } else if let Some(strategy) = status.recommendation {
                 self.preferences.borrow_mut().profile.strategy = strategy;
                 self.strategy_choice.set_selected(strategy as u32);
                 self.save();
@@ -683,6 +1085,74 @@ impl Desktop {
         self.status.replace(status);
     }
 
+    fn apply_recommended_method(&self, method: DpiMethod) {
+        {
+            let mut prefs = self.preferences.borrow_mut();
+            prefs.profile.dpi_method = Some(method);
+            prefs.profile.strategy = method.fallback_strategy();
+        }
+        let strategy_idx = method.fallback_strategy() as u32;
+        self.strategy_choice.set_selected(strategy_idx);
+        self.refresh_dpi_methods();
+        self.save();
+    }
+
+    fn refresh_dpi_methods(&self) {
+        let (labels, selected_index) = {
+            let prefs = self.preferences.borrow();
+            let catalog = self.catalog.borrow();
+            let methods = catalog
+                .isps
+                .get(&prefs.profile.isp)
+                .or_else(|| catalog.isps.get("other"))
+                .map(|isp| isp.available_methods())
+                .unwrap_or(&DpiMethod::ALL);
+            let mut items = Vec::with_capacity(methods.len() + 1);
+            items.push(self.strings.get("dpi-method-default"));
+            let mut selected = 0u32;
+            for (index, &method) in methods.iter().enumerate() {
+                if prefs.profile.dpi_method == Some(method) {
+                    selected = (index + 1) as u32;
+                }
+                items.push(format!("{}. {}", index + 1, method.label()));
+            }
+            (items, selected)
+        };
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let model = gtk::StringList::new(&refs);
+        self.filling_methods.set(true);
+        self.dpi_method_choice.set_model(Some(&model));
+        self.dpi_method_choice.set_selected(selected_index);
+        self.filling_methods.set(false);
+    }
+
+    fn set_traffic_mode(&self, mode: TrafficMode) {
+        self.preferences.borrow_mut().profile.traffic_mode = mode;
+        self.split_switch.set_active(mode == TrafficMode::Split);
+        self.render_split(&self.status.borrow());
+    }
+
+    fn render_split(&self, status: &Status) {
+        let split = self.split_switch.is_active();
+        let can_apply = status.traffic_mode.is_some()
+            && (!status.active || status.can_stop)
+            && !status.testing
+            && !self.acting.get();
+        self.split_switch.set_sensitive(can_apply);
+        self.split_apply
+            .set_visible(split && status.active && status.can_stop);
+        self.split_apply.set_sensitive(can_apply);
+        self.apps_section.set_visible(split);
+        let key = if self.ready.get() && status.traffic_mode.is_none() {
+            "split-update-service"
+        } else if split {
+            "split-description"
+        } else {
+            "split-system"
+        };
+        self.split_notice.set_label(&self.strings.get(key));
+    }
+
     fn toggle(self: &Rc<Self>) {
         if self.ready.get() {
             let action = if self.status.borrow().active {
@@ -694,24 +1164,65 @@ impl Desktop {
         }
     }
 
+    fn save_openvpn(self: &Rc<Self>, request: OpenvpnConfigRequest) {
+        if self.acting.replace(true) {
+            return;
+        }
+        self.openvpn_save.set_sensitive(false);
+        self.openvpn_remove.set_sensitive(false);
+        let backend = self.backend.clone();
+        self.work(
+            async move {
+                let payload = serde_json::to_string(&request)?;
+                backend
+                    .proxy()
+                    .await?
+                    .call::<_, _, ()>("SaveOpenvpnConfig", &(payload,))
+                    .await?;
+                Ok(())
+            },
+            |ui, result| {
+                ui.acting.set(false);
+                match result {
+                    Ok(()) => ui.notify(&ui.strings.get("openvpn-saved")),
+                    Err(error) => ui.notify(&error.to_string()),
+                }
+                ui.poll();
+                ui.refresh_logs();
+            },
+        );
+    }
+
     fn action(self: &Rc<Self>, action: UiAction) {
         if self.acting.replace(true) {
             return;
         }
         self.toggle.set_sensitive(false);
+        self.render_split(&self.status.borrow());
         let backend = self.backend.clone();
-        let profile = self.preferences.borrow().profile.clone();
+        let mut profile = self.preferences.borrow().profile.clone();
+        profile.applications = self
+            .preferences
+            .borrow()
+            .apps
+            .iter()
+            .any(|app| app.selected);
         self.work(
             async move {
                 let proxy = backend.proxy().await?;
                 let json = serde_json::to_string(&profile)?;
                 match action {
-                    UiAction::Start => proxy.call::<_, _, ()>("Start", &(json,)).await?,
+                    UiAction::Start | UiAction::ChangeTrafficMode(_) => {
+                        proxy.call::<_, _, ()>("Start", &(json,)).await?;
+                    }
                     UiAction::Stop => proxy.call::<_, _, ()>("Stop", &()).await?,
                     UiAction::StartSaved => proxy.call::<_, _, ()>("StartSaved", &()).await?,
                     UiAction::Find => proxy.call::<_, _, ()>("FindStrategy", &(json,)).await?,
                     UiAction::Cancel => proxy.call::<_, _, ()>("CancelStrategy", &()).await?,
                     UiAction::RestoreDns => proxy.call::<_, _, ()>("RestoreDns", &()).await?,
+                    UiAction::RemoveOpenvpn => {
+                        proxy.call::<_, _, ()>("RemoveOpenvpnConfig", &()).await?;
+                    }
                     UiAction::Auto(enabled) => {
                         proxy
                             .call::<_, _, ()>("SetBootProfile", &(enabled, json))
@@ -723,10 +1234,15 @@ impl Desktop {
             move |ui, result| {
                 ui.acting.set(false);
                 if let Err(error) = result {
+                    if let UiAction::ChangeTrafficMode(previous) = action {
+                        ui.set_traffic_mode(previous);
+                    }
                     ui.notify(&error.to_string());
                 } else {
                     match action {
+                        UiAction::ChangeTrafficMode(_) => ui.save(),
                         UiAction::Find => ui.strategy_pending.set(true),
+                        UiAction::RemoveOpenvpn => ui.notify(&ui.strings.get("openvpn-removed")),
                         UiAction::Auto(_) => {
                             ui.autostart_dirty.set(false);
                             if let Err(error) = preferences::remove_legacy_autostart() {
@@ -802,8 +1318,11 @@ impl Desktop {
         let model = gtk::StringList::new(&names);
         let services = catalog.services.clone();
         drop(catalog);
+        self.filling_catalog.set(true);
         self.isp_choice.set_model(Some(&model));
         self.isp_choice.set_selected(position as u32);
+        self.filling_catalog.set(false);
+        self.refresh_dpi_methods();
         for (id, service) in services {
             let check = gtk::CheckButton::with_label(&service.name);
             check.set_active(self.preferences.borrow().profile.services.contains(&id));
@@ -859,22 +1378,39 @@ impl Desktop {
 
     fn draw_apps(self: &Rc<Self>) {
         clear(&self.apps_list);
-        for (index, app) in self.preferences.borrow().apps.iter().enumerate() {
+        for (index, app) in self.preferences.borrow().apps.iter().cloned().enumerate() {
+            let selected = gtk::CheckButton::with_label(&app.name);
+            selected.set_active(app.selected);
+            selected.set_hexpand(true);
             let launch = button(&self.strings, "launch");
+            launch.set_sensitive(app.selected);
             let remove = button(&self.strings, "remove");
-            let content = row(&app.name, &launch);
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            content.append(&selected);
+            content.append(&launch);
             content.append(&remove);
             let weak = Rc::downgrade(self);
-            let app = app.clone();
+            let launch_button = launch.clone();
+            selected.connect_toggled(move |choice| {
+                if let Some(ui) = weak.upgrade() {
+                    if let Some(app) = ui.preferences.borrow_mut().apps.get_mut(index) {
+                        app.selected = choice.is_active();
+                    }
+                    launch_button.set_sensitive(choice.is_active());
+                    ui.save();
+                }
+            });
+            let weak = Rc::downgrade(self);
             launch.connect_clicked(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    match ui.status.borrow().proxy_port {
-                        Some(port) => {
+                    let status = ui.status.borrow();
+                    match (status.traffic_mode, status.proxy_port) {
+                        (Some(TrafficMode::Split), Some(port)) if !ui.acting.get() => {
                             if let Err(error) = app.launch(port) {
                                 ui.notify(&error.to_string());
                             }
                         }
-                        None => ui.notify(&ui.strings.get("proxy-off")),
+                        _ => ui.notify(&ui.strings.get("proxy-off")),
                     }
                 }
             });
@@ -914,8 +1450,10 @@ impl Drop for Desktop {
 #[derive(Clone, Copy)]
 enum UiAction {
     Start,
+    ChangeTrafficMode(TrafficMode),
     Stop,
     RestoreDns,
+    RemoveOpenvpn,
     Find,
     Cancel,
     Auto(bool),

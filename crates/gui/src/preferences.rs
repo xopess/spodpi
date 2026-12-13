@@ -48,6 +48,12 @@ pub struct App {
     pub name: String,
     pub executable: PathBuf,
     pub arguments: Vec<String>,
+    #[serde(default = "selected_by_default")]
+    pub selected: bool,
+}
+
+fn selected_by_default() -> bool {
+    true
 }
 
 impl App {

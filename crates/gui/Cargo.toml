@@ -27,7 +27,7 @@ maintainer = "Spodpi contributors <maintainers@spodpi.invalid>"
 section = "net"
 priority = "optional"
 depends = "$auto, libgtk-4-1 (>= 4.0), libadwaita-1-0 (>= 1.0), systemd, dbus, polkitd | policykit-1, nftables, iproute2, ca-certificates"
-recommends = "wireguard-tools, systemd-resolved"
+recommends = "wireguard-tools, openvpn, systemd-resolved"
 maintainer-scripts = "../../packaging/deb"
 license-file = "../../LICENSE"
 assets = [
