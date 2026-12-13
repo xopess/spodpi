@@ -35,6 +35,9 @@ case "${1:-}" in
         if systemctl is-active --quiet spodpi-daemon.service; then
             systemctl restart spodpi-daemon.service
         fi
+        if [ "$1" = install ] && pgrep -x spodpi-gui >/dev/null 2>&1; then
+            printf '%s\n' 'Not: Arka planda (sistem tepsisinde) açık olan eski Spodpi arayüzünü Çıkış düğmesiyle kapatıp yeniden açın.'
+        fi
         ;;
     uninstall)
         if systemctl is-active --quiet spodpi-boot.service; then

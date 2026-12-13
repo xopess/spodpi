@@ -1,0 +1,17 @@
+# OpenVPN profili arayüzden (.ovpn dosyası seçerek) yüklenebilir veya
+# root sahipliğinde /etc/spodpi/openvpn.ovpn konumuna yerleştirilebilir.
+# Kimlik doğrulama gerekiyorsa /etc/spodpi/openvpn.auth (0600, iki satır:
+# kullanıcı adı ve parola) oluşturulabilir.
+#
+# client
+# proto udp
+# remote 203.0.113.10 1194
+# resolv-retry infinite
+# nobind
+# persist-key
+# remote-cert-tls server
+# <ca>
+# -----BEGIN CERTIFICATE-----
+# ...
+# -----END CERTIFICATE-----
+# </ca>
