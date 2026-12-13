@@ -19,10 +19,15 @@ if ! getent passwd spodpi >/dev/null; then
 fi
 install -d -m0755 /etc/spodpi /usr/lib/spodpi/engines
 install -d -m0700 /var/lib/spodpi
+mount -t tmpfs -o mode=0755 tmpfs /etc/spodpi
+mount -t tmpfs -o mode=0755 tmpfs /usr/lib/spodpi
+mount -t tmpfs -o mode=0700 tmpfs /var/lib/spodpi
+install -d -m0755 /usr/lib/spodpi/engines
 install -m0755 "$project/target/release/spodpi-daemon" /run/spodpi-test/spodpi-daemon
 install -m0644 "$project/qa/fixtures/mock-motor" "$project/qa/fixtures/isolated-ipc.py" /run/spodpi-test/
 if [ "${SPODPI_QA_GUI:-0}" = 1 ]; then
-    install -m0755 "$project/target/release/spodpi-gui" "$project/dist/Spodpi-x86_64.AppImage" /run/spodpi-test/
+    install -m0755 "$project/target/release/spodpi-gui" /run/spodpi-test/
+    install -m0755 "${SPODPI_QA_APPIMAGE:-$project/dist/Spodpi-x86_64.AppImage}" /run/spodpi-test/Spodpi-x86_64.AppImage
     install -m0644 "$project/qa/fixtures/gui.py" /run/spodpi-test/
 fi
 cat >/run/spodpi-test/bus.conf <<BUS_XML

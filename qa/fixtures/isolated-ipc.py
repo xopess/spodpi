@@ -69,10 +69,11 @@ def install(engine, data):
     binary.write_bytes(data)
     binary.chmod(0o755)
 
-def pins(bad=False):
+def pins(bad=False, application_motor=FIXTURE):
     digest = hashlib.sha256(FIXTURE).hexdigest()
+    application_digest = hashlib.sha256(application_motor).hexdigest()
     CONFIG.write_text(f'[nfqws]\nversion="test"\nsha256="{digest}"\n'
-                      f'[ciadpi]\nversion="test"\nsha256="{("0"*64) if bad else digest}"\n')
+                      f'[ciadpi]\nversion="test"\nsha256="{("0"*64) if bad else application_digest}"\n')
 
 def start_daemon(client):
     child = subprocess.Popen([BIN], stdout=subprocess.DEVNULL)
@@ -206,6 +207,48 @@ try:
     run("nft", "add", "table", "inet", "qa_foreign")
     foreign = run("nft", "list", "table", "inet", "qa_foreign")
     baseline = tables()
+    hostlist = Path("/run/spodpi/hosts")
+    split = {**profile, "traffic_mode": "split"}
+    apps_only = {**split, "domains": [], "applications": True}
+    system = {**profile, "traffic_mode": "system", "domains": [], "applications": True}
+    call(client, "Start", split)
+    assert state(client)["traffic_mode"] == "split" and state(client)["proxy_port"] is None
+    assert hostlist.read_bytes() == b"target.example\n"
+    assert "--hostlist=/run/spodpi/hosts" in run("ps", "-o", "args=", "--ppid", str(daemon.pid))
+    pins(bad=True)
+    rejected(lambda: call(client, "Start", {**split, "applications": True}), "SHA-256 uyuşmuyor")
+    assert state(client)["traffic_mode"] == "split" and hostlist.is_file()
+    broken_worker = b"#!/bin/sh\nexit 17\n"
+    pins(application_motor=broken_worker)
+    install("ciadpi", broken_worker)
+    rejected(lambda: call(client, "Start", {**split, "applications": True}), "Motor başlatma sırasında kapandı")
+    assert state(client)["active"] and state(client)["proxy_port"] is None
+    assert hostlist.read_bytes() == b"target.example\n"
+    install("ciadpi", FIXTURE)
+    pins()
+    call(client, "Start", {**split, "applications": True})
+    assert state(client)["proxy_port"] > 0 and hostlist.is_file()
+    workers = run("ps", "-o", "args=", "--ppid", str(daemon.pid)).splitlines()
+    assert any("ciadpi " in args and "--hosts" not in args for args in workers)
+    decision = "deny"
+    rejected(lambda: call(client, "Start", system), "polkit")
+    decision = "allow"
+    assert state(client)["traffic_mode"] == "split" and hostlist.is_file()
+    call(client, "Start", apps_only)
+    assert state(client)["proxy_port"] > 0 and not hostlist.exists() and tables() == baseline
+    call(client, "Start", system)
+    assert state(client)["traffic_mode"] == "system" and state(client)["proxy_port"] is None
+    assert set(tables()) - set(baseline) == {"table inet spodpi_dpi"} and not hostlist.exists()
+    workers = run("ps", "-o", "args=", "--ppid", str(daemon.pid))
+    assert "nfqws " in workers and "--hostlist" not in workers and "ciadpi " not in workers
+    call(client, "Start", {**apps_only, "applications": False})
+    assert state(client)["traffic_mode"] == "split" and state(client)["proxy_port"] is None
+    assert tables() == baseline and not hostlist.exists()
+    call(client, "Start", split)
+    assert state(client)["traffic_mode"] == "split" and hostlist.read_bytes() == b"target.example\n"
+    call(client, "Stop")
+    assert tables() == baseline and not hostlist.exists()
+    print("Scope: services, apps, combined, empty selection, polkit denial, rollback and system-wide mode verified", flush=True)
     for _ in range(2):
         call(client, "Start", profile)
         assert set(tables()) - set(baseline) == {"table inet spodpi_dpi"}
