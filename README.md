@@ -2,7 +2,7 @@
 
 Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünmüş yönlendirme sunan, Türkçe arayüzlü bir uygulamadır. GTK4/libadwaita arayüzü normal kullanıcı yetkisiyle çalışır. Ağ kurallarını ayrı bir systemd servisi yönetir ve yönetici onayı gereken işlemlerde polkit kullanır. Spodpi telemetri göndermez.
 
-**Güncel kararlı sürüm 0.2.1** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v0.2.1) · [Sorun giderme](#sorun-giderme)
+**Güncel kararlı sürüm 1.0.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v1.0.0) · [Sorun giderme](#sorun-giderme)
 
 ## Özellikler
 
@@ -20,24 +20,24 @@ Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünm
 
 Yayımlanan paketler **Linux x86_64** ve **glibc 2.39 veya üzeri** içindir. Spodpi systemd, D-Bus, polkit ve bir grafik kimlik doğrulama ajanı kullanır. Arayüz için GTK4 ve libadwaita, Zapret için nftables gerekir. Şifreli DNS için systemd-resolved, WireGuard için wireguard-tools gerekir.
 
-[0.2.1 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v0.2.1) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
+[1.0.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v1.0.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
 
 ### Debian ve Ubuntu
 
 ```sh
-sudo apt install ./spodpi_0.2.1-1_amd64.deb
+sudo apt install ./spodpi_1.0.0-1_amd64.deb
 ```
 
 Paket arayüzü, daemon’u ve masaüstü girdisini kurar. Uygulama menüsünde **Spodpi** diye arayın. Daha eski glibc kullanan dağıtımlarda paketi hedef dağıtımda yeniden derleyin.
 
 ### AppImage ve ayrı daemon
 
-Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-0.2.1-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
+Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-1.0.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
 
 ```sh
-tar -xzf spodpi-daemon-0.2.1-linux-x86_64.tar.gz
+tar -xzf spodpi-daemon-1.0.0-linux-x86_64.tar.gz
 (
-  cd spodpi-daemon-0.2.1-linux-x86_64
+  cd spodpi-daemon-1.0.0-linux-x86_64
   sudo env SPODPI_RELEASE_DIR="$PWD/bin" sh packaging/install.sh daemon
 )
 chmod +x Spodpi-x86_64.AppImage
@@ -57,7 +57,7 @@ FUSE kullanılamıyorsa `APPIMAGE_EXTRACT_AND_RUN=1 ./Spodpi-x86_64.AppImage` il
 Rust 1.100.1 ile doğrulandı. Dağıtımınızın çalışma zamanı bağımlılıklarını da yükleyin.
 
 ```sh
-git clone --branch v0.2.1 https://github.com/xopess/spodpi.git
+git clone --branch v1.0.0 https://github.com/xopess/spodpi.git
 cd spodpi
 cargo build --locked --release --workspace
 sudo sh packaging/install.sh install
@@ -85,7 +85,9 @@ Daemon her motor başlangıcında dosyanın sahipliğini ve SHA-256 özetini den
 
 Alan bazlı DoH/DoT için sistem çözümlemesi systemd-resolved üzerinden geçmelidir. NetworkManager tarafından yazılan `resolv.conf` dosyası `127.0.0.53` kullanıyorsa bu düzen desteklenir. Yalnızca NetworkManager kullanılan veya `resolv.conf` doğrudan harici sunuculara giden sistemlerde **Sistem DNS’i** seçilebilir. İşletim sisteminin çözümleyicisini atlayan uygulamalar kendi DNS ayarlarını kullanabilir. **Önceki DNS ayarlarına dön** düğmesi Spodpi’nin geçici DNS bağlantısını kaldırır.
 
-WireGuard için sağlayıcınızdan aldığınız eş bilgilerini `/etc/spodpi/wireguard.toml` dosyasına kaydedin. İstemci özel anahtarı `/etc/spodpi/wireguard.key` konumunda root sahipliğinde ve `0600` izinli olmalıdır. Daemon sayısal endpoint IP’si, port ve istemci CIDR’lerini kullanır. [WireGuard yapılandırma örneği](packaging/wireguard.toml.example)
+WireGuard sayfasında sağlayıcınızın tek eşli `.conf` dosyasını içe aktarın, seçili alanlar için WireGuard’ı açın ve ağ profilini başlatın. Spodpi istemci adreslerini, eş anahtarlarını, uç noktayı, `AllowedIPs`, MTU ve keepalive değerlerini kullanır. DNS ayarları Spodpi tarafından yönetilir. Betik yönergeleri reddedilir. İçe aktarılan profil kaldırıldığında varsa yönetici yapılandırması kullanılır.
+
+Elle kurulum için sağlayıcınızdan aldığınız eş bilgilerini `/etc/spodpi/wireguard.toml` dosyasına kaydedin. İstemci özel anahtarı `/etc/spodpi/wireguard.key` konumunda root sahipliğinde ve `0600` izinli olmalıdır. Daemon sayısal endpoint IP’si, port ve istemci CIDR’lerini kullanır. [WireGuard yapılandırma örneği](packaging/wireguard.toml.example)
 
 Grafik arayüzdeki kapsamlar nftables kullanır. Önceki profiller için Zapret’in iptables-nft yedek yolu, yönetici tarafından önceden hazırlanmış `spodpi-egress` ağ ad alanında çalışır. Bu kurulum ayrı yönlendirme, iki doğrulanmış motor ve daemon için `CAP_SYS_ADMIN` gerektirir. Bu yolda WireGuard’ı kapalı tutun. [iptables-nft örneği](packaging/iptables.toml.example)
 

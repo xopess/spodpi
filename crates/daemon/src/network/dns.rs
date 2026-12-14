@@ -38,35 +38,88 @@ pub enum DnsScope {
 #[derive(Clone)]
 enum Upstream {
     Doh {
-        client: reqwest::Client,
+        clients: [reqwest::Client; 2],
         url: String,
     },
     Dot {
         connector: TlsConnector,
         server_name: ServerName<'static>,
-        address: SocketAddr,
+        addresses: [SocketAddr; 2],
+        idle: DotPool,
     },
+}
+
+type DotStream = tokio_rustls::client::TlsStream<TcpStream>;
+type DotPool = Arc<std::sync::Mutex<Vec<(std::time::Instant, DotStream)>>>;
+const DOT_IDLE: Duration = Duration::from_secs(30);
+
+async fn pooled_query(mut stream: DotStream, data: &[u8], idle: &DotPool) -> Result<Vec<u8>> {
+    stream.write_u16(data.len().try_into()?).await?;
+    stream.write_all(data).await?;
+    stream.flush().await?;
+    let length = stream.read_u16().await?;
+    let mut output = vec![0; usize::from(length)];
+    stream.read_exact(&mut output).await?;
+    let reply = validate_reply(data, output)?;
+    let mut pool = idle.lock().unwrap();
+    if pool.len() < 8 {
+        pool.push((std::time::Instant::now(), stream));
+    }
+    Ok(reply)
+}
+
+fn validate_reply(data: &[u8], response: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() >= 2
+            && response.len() >= 12
+            && response[..2] == data[..2]
+            && response[2] & 0x80 != 0,
+        "Geçersiz DNS yanıtı"
+    );
+    ensure!(response[3] & 15 != 2, "DNS sağlayıcısı SERVFAIL döndürdü");
+    Ok(response)
 }
 
 impl Upstream {
     fn new(mode: DnsMode, provider: DnsProvider) -> Result<Self> {
-        let (host, address) = match provider {
-            DnsProvider::Cloudflare => ("cloudflare-dns.com", Ipv4Addr::new(1, 1, 1, 1)),
-            DnsProvider::Quad9 => ("dns.quad9.net", Ipv4Addr::new(9, 9, 9, 9)),
-            DnsProvider::Google => ("dns.google", Ipv4Addr::new(8, 8, 8, 8)),
-            DnsProvider::AdGuard => ("dns.adguard-dns.com", Ipv4Addr::new(94, 140, 14, 14)),
+        let (host, primary, secondary) = match provider {
+            DnsProvider::Cloudflare => (
+                "cloudflare-dns.com",
+                Ipv4Addr::new(1, 1, 1, 1),
+                Ipv4Addr::new(1, 0, 0, 1),
+            ),
+            DnsProvider::Quad9 => (
+                "dns.quad9.net",
+                Ipv4Addr::new(9, 9, 9, 9),
+                Ipv4Addr::new(149, 112, 112, 112),
+            ),
+            DnsProvider::Google => (
+                "dns.google",
+                Ipv4Addr::new(8, 8, 8, 8),
+                Ipv4Addr::new(8, 8, 4, 4),
+            ),
+            DnsProvider::AdGuard => (
+                "dns.adguard-dns.com",
+                Ipv4Addr::new(94, 140, 14, 14),
+                Ipv4Addr::new(94, 140, 15, 15),
+            ),
         };
         match mode {
             DnsMode::Off => bail!("Şifreli DNS etkin değil"),
-            DnsMode::Doh => Ok(Self::Doh {
-                client: reqwest::Client::builder()
-                    .no_proxy()
-                    .timeout(TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resolve(host, SocketAddr::new(address.into(), 443))
-                    .build()?,
-                url: format!("https://{host}/dns-query"),
-            }),
+            DnsMode::Doh => {
+                let client = |address: Ipv4Addr| {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(TIMEOUT)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .resolve(host, SocketAddr::new(address.into(), 443))
+                        .build()
+                };
+                Ok(Self::Doh {
+                    clients: [client(primary)?, client(secondary)?],
+                    url: format!("https://{host}/dns-query"),
+                })
+            }
             DnsMode::Dot => {
                 let roots =
                     RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -79,73 +132,97 @@ impl Upstream {
                 Ok(Self::Dot {
                     connector: TlsConnector::from(Arc::new(config)),
                     server_name: ServerName::try_from(host)?.to_owned(),
-                    address: SocketAddr::new(address.into(), 853),
+                    addresses: [primary, secondary].map(|ip| SocketAddr::new(ip.into(), 853)),
+                    idle: Default::default(),
                 })
             }
         }
     }
 
     async fn query(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let response = timeout(TIMEOUT, async {
-            match self {
-                Self::Doh { client, url } => {
-                    let mut response = client
-                        .post(url)
-                        .header("Content-Type", "application/dns-message")
-                        .header("Accept", "application/dns-message")
-                        .body(data.to_vec())
-                        .send()
-                        .await?
-                        .error_for_status()?;
-                    ensure!(
-                        response
-                            .headers()
-                            .get("content-type")
-                            .and_then(|value| value.to_str().ok())
-                            .is_some_and(
-                                |value| value.split(';').next() == Some("application/dns-message")
-                            ),
-                        "Geçersiz DoH içerik türü"
-                    );
-                    let mut output = Vec::new();
-                    while let Some(chunk) = response.chunk().await? {
+        match self {
+            Self::Doh { clients, url } => {
+                let mut last = None;
+                for client in clients {
+                    let result = async {
+                        let mut response = client
+                            .post(url)
+                            .header("Content-Type", "application/dns-message")
+                            .header("Accept", "application/dns-message")
+                            .body(data.to_vec())
+                            .send()
+                            .await?
+                            .error_for_status()?;
                         ensure!(
-                            output.len() + chunk.len() <= MAX_DNS_MESSAGE,
-                            "DoH yanıtı çok büyük"
+                            response
+                                .headers()
+                                .get("content-type")
+                                .and_then(|value| value.to_str().ok())
+                                .is_some_and(|value| value.split(';').next()
+                                    == Some("application/dns-message")),
+                            "Geçersiz DoH içerik türü"
                         );
-                        output.extend_from_slice(&chunk);
+                        let mut output = Vec::new();
+                        while let Some(chunk) = response.chunk().await? {
+                            ensure!(
+                                output.len() + chunk.len() <= MAX_DNS_MESSAGE,
+                                "DoH yanıtı çok büyük"
+                            );
+                            output.extend_from_slice(&chunk);
+                        }
+                        validate_reply(data, output)
                     }
-                    Ok(output)
+                    .await;
+                    match result {
+                        Ok(reply) => return Ok(reply),
+                        Err(error) => last = Some(error),
+                    }
                 }
-                Self::Dot {
-                    connector,
-                    server_name,
-                    address,
-                } => {
-                    let stream = TcpStream::connect(address).await?;
-                    let mut tls = connector.connect(server_name.clone(), stream).await?;
-                    tls.write_u16(data.len().try_into()?).await?;
-                    tls.write_all(data).await?;
-                    tls.flush().await?;
-                    let length = tls.read_u16().await?;
-                    let mut output = vec![0; usize::from(length)];
-                    tls.read_exact(&mut output).await?;
-                    Ok(output)
-                }
+                Err(last.expect("two DoH endpoints"))
             }
-        })
-        .await
-        .context("Şifreli DNS zaman aşımı")??;
-        ensure!(
-            response.len() >= 12 && response[..2] == data[..2] && response[2] & 0x80 != 0,
-            "Geçersiz DNS yanıtı"
-        );
-        Ok(response)
+            Self::Dot {
+                connector,
+                server_name,
+                addresses,
+                idle,
+            } => {
+                let cached = {
+                    let mut pool = idle.lock().unwrap();
+                    pool.retain(|(time, _)| time.elapsed() < DOT_IDLE);
+                    pool.pop().map(|(_, stream)| stream)
+                };
+                // A stale pooled socket must not consume the primary endpoint's
+                // fresh connection attempt. Fall back even after a failed TLS handshake.
+                if let Some(stream) = cached
+                    && let Ok(Ok(reply)) = timeout(TIMEOUT, pooled_query(stream, data, idle)).await
+                {
+                    return Ok(reply);
+                }
+                let mut last = None;
+                for address in addresses {
+                    let attempt = timeout(TIMEOUT, async {
+                        let stream = connector
+                            .connect(server_name.clone(), TcpStream::connect(address).await?)
+                            .await?;
+                        pooled_query(stream, data, idle).await
+                    })
+                    .await
+                    .context("DoT zaman aşımı")
+                    .and_then(|result| result);
+                    match attempt {
+                        Ok(reply) => return Ok(reply),
+                        Err(error) => last = Some(error),
+                    }
+                }
+                Err(last.expect("two DoT endpoints"))
+            }
+        }
     }
 }
 
 pub struct Dns {
     tasks: JoinSet<()>,
+    bus: zbus::Connection,
 }
 
 pub async fn environment(bus: &zbus::Connection) -> Result<DnsEnvironment> {
@@ -229,6 +306,17 @@ impl Dns {
                 Some(selected) => DnsScope::Domains(Arc::new(selected.clone())),
                 None => DnsScope::SystemWide,
             };
+            if let Upstream::Dot { idle, .. } = &upstream {
+                let idle = idle.clone();
+                tasks.spawn(async move {
+                    loop {
+                        tokio::time::sleep(DOT_IDLE).await;
+                        idle.lock()
+                            .unwrap()
+                            .retain(|(time, _)| time.elapsed() < DOT_IDLE);
+                    }
+                });
+            }
             tasks.spawn(serve_udp(
                 udp,
                 upstream.clone(),
@@ -259,7 +347,10 @@ impl Dns {
                 .call::<_, _, ()>("SetLinkDomains", &(index, routes))
                 .await?;
             let _ = manager.call::<_, _, ()>("FlushCaches", &()).await;
-            Ok(Self { tasks })
+            Ok(Self {
+                tasks,
+                bus: bus.clone(),
+            })
         }
         .await;
         if result.is_err() {
@@ -271,7 +362,19 @@ impl Dns {
     pub async fn stop(&mut self) -> Result<()> {
         let result = cleanup().await;
         self.tasks.shutdown().await;
-        result
+        let manager = zbus::Proxy::new(
+            &self.bus,
+            "org.freedesktop.resolve1",
+            "/org/freedesktop/resolve1",
+            "org.freedesktop.resolve1.Manager",
+        )
+        .await?;
+        result.and(
+            manager
+                .call::<_, _, ()>("FlushCaches", &())
+                .await
+                .map_err(Into::into),
+        )
     }
 }
 
@@ -293,6 +396,9 @@ async fn serve_udp(
             continue;
         }
         let Ok(permit) = limit.clone().try_acquire_owned() else {
+            if let Some(reply) = reply_with_code(&buffer[..size], 2, false) {
+                let _ = socket.send_to(&reply, peer).await;
+            }
             continue;
         };
         let request = buffer[..size].to_vec();
@@ -334,18 +440,24 @@ async fn serve_tcp(
         let scope = scope.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let _ = timeout(TIMEOUT * 3, async {
-                let size = stream.read_u16().await?;
-                let mut request = vec![0; usize::from(size)];
-                stream.read_exact(&mut request).await?;
-                if let Some(reply) = answer(&upstream, &scope, &request).await {
-                    stream.write_u16(reply.len() as u16).await?;
-                    stream.write_all(&reply).await?;
-                    stream.shutdown().await?;
+            loop {
+                let Ok(Ok(size)) = timeout(Duration::from_secs(10), stream.read_u16()).await else {
+                    break;
+                };
+                let result = timeout(TIMEOUT * 4, async {
+                    let mut request = vec![0; usize::from(size)];
+                    stream.read_exact(&mut request).await?;
+                    if let Some(reply) = answer(&upstream, &scope, &request).await {
+                        stream.write_u16(reply.len() as u16).await?;
+                        stream.write_all(&reply).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
                 }
-                Ok::<_, std::io::Error>(())
-            })
-            .await;
+            }
         });
     }
 }
@@ -483,7 +595,8 @@ mod tests {
         Upstream::Dot {
             connector: TlsConnector::from(Arc::new(config)),
             server_name: ServerName::try_from("github.com").unwrap(),
-            address: fixture.address,
+            addresses: [fixture.address; 2],
+            idle: Default::default(),
         }
     }
 
@@ -491,15 +604,20 @@ mod tests {
     async fn local_doh_and_dot_respect_scope_and_tls_trust() {
         let http = tls::Fixture::spawn("http");
         let tcp = tls::Fixture::spawn("dot");
-        let selected = DnsScope::Domains(Arc::new(BTreeSet::from([
-            "discord.com".parse::<Domain>().unwrap()
-        ])));
+        let selected = DnsScope::Domains(Arc::new(BTreeSet::from(["discord.com"
+            .parse::<Domain>()
+            .unwrap()])));
         let empty = DnsScope::Domains(Arc::new(BTreeSet::new()));
         let system = DnsScope::SystemWide;
         let doh = |trusted| Upstream::Doh {
-            client: http.client(trusted),
+            clients: [http.client(trusted), http.client(trusted)],
             url: "https://github.com/dns-query".into(),
         };
+        let fallback = Upstream::Doh {
+            clients: [http.client(false), http.client(true)],
+            url: "https://github.com/dns-query".into(),
+        };
+        assert!(fallback.query(DNS_QUERY).await.is_ok());
         for (name, good, bad) in [
             ("DoH", doh(true), doh(false)),
             ("DoT", dot(&tcp, true), dot(&tcp, false)),
@@ -521,6 +639,74 @@ mod tests {
                 "{name}: trusted TLS accepted, system-wide and SVCB resolved, unselected name refused, untrusted CA rejected"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_client_reuses_tls_and_recovers_from_a_closed_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fixture = tls::Fixture::spawn("dot-persistent");
+        let mut upstream = dot(&fixture, true);
+        let Upstream::Dot { addresses, .. } = &mut upstream else {
+            unreachable!()
+        };
+        let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        addresses[0] = unavailable.local_addr().unwrap();
+        drop(unavailable);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(super::serve_tcp(
+            listener,
+            upstream,
+            DnsScope::SystemWide,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        for (index, query) in [DNS_QUERY, OTHER_QUERY, SVCB_QUERY].into_iter().enumerate() {
+            stream.write_u16(query.len() as u16).await.unwrap();
+            stream.write_all(query).await.unwrap();
+            let count = stream.read_u16().await.unwrap();
+            let mut response = vec![0; usize::from(count)];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response[..2], &query[..2]);
+            assert_eq!(response[3] & 15, 0);
+            // Fixture closes after two replies on the same TLS connection.
+            assert_eq!(
+                std::fs::read(fixture.files.join("connections"))
+                    .unwrap()
+                    .len(),
+                if index < 2 { 1 } else { 2 }
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn overloaded_udp_answers_servfail() {
+        let upstream = Upstream::new(
+            spodpi_core::config::DnsMode::Dot,
+            spodpi_core::config::DnsProvider::Google,
+        )
+        .unwrap();
+        let listener = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(super::serve_udp(
+            listener,
+            upstream,
+            DnsScope::SystemWide,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        ));
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(DNS_QUERY, address).await.unwrap();
+        let mut response = [0; 512];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&response[..4], &[0x12, 0x34, 0x81, 0x82]);
+        server.abort();
     }
 
     #[test]

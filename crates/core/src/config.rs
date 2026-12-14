@@ -27,6 +27,7 @@ pub enum DpiPlan {
     Legacy(EngineKind),
     Split { services: bool, applications: bool },
     System,
+    DnsOnly,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -159,6 +160,7 @@ pub struct Profile {
     pub domains: BTreeSet<Domain>,
     pub dns: DnsMode,
     pub dns_provider: DnsProvider,
+    pub dns_only: bool,
     pub wireguard: bool,
     pub openvpn: bool,
 }
@@ -177,6 +179,7 @@ impl Default for Profile {
             domains: BTreeSet::new(),
             dns: DnsMode::Off,
             dns_provider: DnsProvider::default(),
+            dns_only: false,
             wireguard: false,
             openvpn: false,
         }
@@ -189,15 +192,17 @@ pub enum ProfileError {
     Empty,
     #[error("WireGuard ve OpenVPN aynı anda etkinleştirilemez")]
     ConflictingTunnels,
-    #[error("the selected service or internet provider does not exist")]
+    #[error("Sadece DNS modu için DoH veya DoT seçin")]
+    DnsRequired,
+    #[error("Seçilen servis veya internet sağlayıcısı bulunamadı")]
     UnknownProfile,
-    #[error("too many selected domains")]
+    #[error("Çok fazla alan adı seçildi")]
     TooManyDomains,
-    #[error("request exceeds the permitted size")]
+    #[error("İstek izin verilen boyutu aşıyor")]
     TooLarge,
-    #[error("invalid profile: {0}")]
+    #[error("Geçersiz profil: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid TOML profile: {0}")]
+    #[error("Geçersiz TOML profili: {0}")]
     Toml(#[from] toml::de::Error),
 }
 
@@ -251,10 +256,24 @@ impl Profile {
         if !catalog.isps.contains_key(&self.isp) {
             return Err(ProfileError::UnknownProfile);
         }
+        if self.dns_only {
+            if self.wireguard || self.openvpn {
+                return Err(ProfileError::ConflictingTunnels);
+            }
+            if self.dns == DnsMode::Off {
+                return Err(ProfileError::DnsRequired);
+            }
+            let needs_domains = self.traffic_mode != TrafficMode::System;
+            let domains = match self.selected_domains(catalog) {
+                Err(ProfileError::Empty) if !needs_domains => BTreeSet::new(),
+                result => result?,
+            };
+            return Ok((DpiPlan::DnsOnly, domains));
+        }
         let needs_domains = self.wireguard
             || self.traffic_mode == TrafficMode::Legacy
             || (self.traffic_mode == TrafficMode::Split
-                && (self.dns != DnsMode::Off || self.openvpn));
+                && (!self.applications || self.dns != DnsMode::Off || self.openvpn));
         let domains = match self.selected_domains(catalog) {
             Err(ProfileError::Empty) if !needs_domains => BTreeSet::new(),
             result => result?,
@@ -327,13 +346,10 @@ mod tests {
             )
         );
         profile.applications = false;
-        assert_eq!(
-            profile.activation(&catalog).unwrap().0,
-            DpiPlan::Split {
-                services: false,
-                applications: false
-            }
-        );
+        assert!(matches!(
+            profile.activation(&catalog),
+            Err(ProfileError::Empty)
+        ));
         profile.dns = DnsMode::Dot;
         assert!(matches!(
             profile.activation(&catalog),

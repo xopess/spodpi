@@ -18,6 +18,7 @@ case "${1:-}" in
         install -Dm0644 "$packaging_dir/systemd/spodpi-boot.service" /usr/lib/systemd/system/spodpi-boot.service
         install -d -m 0755 /usr/lib/systemd/system/multi-user.target.wants
         ln -sfn ../spodpi-boot.service /usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service
+        install -Dm0644 "$packaging_dir/systemd/60-spodpi-wireguard.conf" /usr/lib/sysctl.d/60-spodpi-wireguard.conf
         install -Dm0644 "$packaging_dir/systemd/spodpi.conf" /usr/lib/sysusers.d/spodpi.conf
         install -Dm0644 "$packaging_dir/dbus/io.github.spodpi.Spodpi.conf" /usr/share/dbus-1/system.d/io.github.spodpi.Spodpi.conf
         install -Dm0644 "$packaging_dir/dbus/io.github.spodpi.Spodpi.service" /usr/share/dbus-1/system-services/io.github.spodpi.Spodpi.service
@@ -25,14 +26,15 @@ case "${1:-}" in
         if [ "$1" = install ]; then
             install -Dm0755 "$release_dir/spodpi-gui" /usr/bin/spodpi-gui
             install -Dm0644 "$packaging_dir/io.github.spodpi.Spodpi.desktop" /usr/share/applications/io.github.spodpi.Spodpi.desktop
-            install -Dm0644 "$project_dir/assets/io.github.spodpi.Spodpi.png" /usr/share/icons/hicolor/64x64/apps/io.github.spodpi.Spodpi.png
+            install -Dm0644 "$project_dir/assets/io.github.spodpi.Spodpi.png" /usr/share/icons/hicolor/256x256/apps/io.github.spodpi.Spodpi.png
         fi
         systemd-sysusers /usr/lib/sysusers.d/spodpi.conf
         systemctl daemon-reload
+        systemctl reset-failed spodpi-daemon.service spodpi-boot.service 2>/dev/null || :
         if ! systemctl reload dbus.service; then
             printf '%s\n' 'D-Bus ilkesini etkinleştirmek için yeniden başlatma gerekebilir.' >&2
         fi
-        if systemctl is-active --quiet spodpi-daemon.service; then
+        if systemctl is-active --quiet spodpi-daemon.service || systemctl is-failed --quiet spodpi-daemon.service; then
             systemctl restart spodpi-daemon.service
         fi
         if [ "$1" = install ] && pgrep -x spodpi-gui >/dev/null 2>&1; then
@@ -45,7 +47,7 @@ case "${1:-}" in
         fi
         systemctl stop spodpi-daemon.service
         systemctl disable spodpi-daemon.service
-        rm -f /usr/lib/spodpi/spodpi-daemon /usr/bin/spodpi-gui \
+        rm -f /usr/lib/sysctl.d/60-spodpi-wireguard.conf /usr/lib/spodpi/spodpi-daemon /usr/bin/spodpi-gui \
             /usr/lib/systemd/system/spodpi-daemon.service /usr/lib/sysusers.d/spodpi.conf \
             /usr/lib/systemd/system/spodpi-boot.service \
             /usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service \
@@ -53,6 +55,7 @@ case "${1:-}" in
             /usr/share/dbus-1/system-services/io.github.spodpi.Spodpi.service \
             /usr/share/polkit-1/actions/io.github.spodpi.Spodpi.policy \
             /usr/share/applications/io.github.spodpi.Spodpi.desktop \
+            /usr/share/icons/hicolor/256x256/apps/io.github.spodpi.Spodpi.png \
             /usr/share/icons/hicolor/64x64/apps/io.github.spodpi.Spodpi.png
         for directory in /usr/lib/spodpi/engines /usr/lib/spodpi /etc/spodpi; do
             if [ -d "$directory" ]; then

@@ -175,13 +175,11 @@ impl Updates {
         let updates = self.clone();
         ui.work(
             async move {
-                let engines = match backend.proxy().await {
-                    Ok(proxy) => proxy
-                        .call::<_, _, Vec<(String, String)>>("Engines", &())
-                        .await
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
+                let engines = backend
+                    .call::<_, Vec<(String, String)>>("Engines", &())
+                    .await
+                    .unwrap_or_default();
+                let client = releases::client()?;
                 let engine_checks = async {
                     let mut jobs = tokio::task::JoinSet::new();
                     for (engine, installed) in engines {
@@ -190,8 +188,9 @@ impl Updates {
                             "ciadpi" => "hufrea/byedpi",
                             _ => continue,
                         };
+                        let client = client.clone();
                         jobs.spawn(async move {
-                            match releases::latest_engine(repo).await {
+                            match releases::latest_engine_with_client(&client, repo).await {
                                 Ok(latest) if releases::engine_is_newer(&latest, &installed) => {
                                     format!("{engine} {installed} · yeni sürüm {latest}")
                                 }
@@ -216,7 +215,11 @@ impl Updates {
                     let release = match &config {
                         Some(config) => {
                             config
-                                .check(&env!("CARGO_PKG_VERSION").parse()?, channel)
+                                .check_with_client(
+                                    &client,
+                                    &env!("CARGO_PKG_VERSION").parse()?,
+                                    channel,
+                                )
                                 .await?
                         }
                         None => None,
@@ -323,16 +326,16 @@ fn catalog_action(ui: &Rc<Desktop>, install: bool) {
     let backend = ui.backend.clone();
     ui.work(
         async move {
-            let proxy = backend.proxy().await?;
+            let proxy = backend;
             if install {
                 let config =
                     UpdateConfig::load()?.context("Güncelleme güven yapılandırması eksik")?;
                 let catalog = config.download_catalog().await?;
                 proxy
-                    .call::<_, _, ()>("InstallCatalog", &(catalog.document, catalog.signature))
+                    .call::<_, ()>("InstallCatalog", &(catalog.document, catalog.signature))
                     .await?;
             } else {
-                proxy.call::<_, _, ()>("RollbackCatalog", &()).await?;
+                proxy.call::<_, ()>("RollbackCatalog", &()).await?;
             }
             Ok::<_, anyhow::Error>(())
         },

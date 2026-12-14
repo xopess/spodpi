@@ -3,6 +3,9 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -53,6 +56,91 @@ def state(client):
 def set_boot_profile(client, enabled, profile):
     client.call_sync(BUS, OBJECT, IFACE, "SetBootProfile",
                      GLib.Variant("(bs)", (enabled, json.dumps(profile))), None, 0, 7000, None)
+
+def wireguard_roundtrip(client, profile, resolv):
+    # This fixture runs inside test-isolated.sh's private mount and network namespaces.
+    peer = "qa-wg-peer"
+    target = "198.51.100.23"
+    def remote(*args):
+        return run("ip", "netns", "exec", peer, *args)
+
+    def public(private):
+        return subprocess.check_output(["wg", "pubkey"], input=private, text=True).strip()
+
+    def import_config(raw):
+        client.call_sync(BUS, OBJECT, IFACE, "SaveWireguardConfig",
+                         GLib.Variant("(s)", (raw,)), None, 0, 5000, None)
+
+    before = resolv.read_bytes()
+    server_key = WORK / "wg-server.key"
+    server_key.touch(mode=0o600)
+    server_key.write_text(run("wg", "genkey"))
+    private = run("wg", "genkey")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
+        dns.bind(("127.0.0.17", 53))
+        dns.settimeout(0.2)
+        done = threading.Event()
+        def answer():
+            while not done.is_set():
+                try:
+                    query, address = dns.recvfrom(4096)
+                except TimeoutError:
+                    continue
+                end = query.index(0, 12) + 5
+                question = query[12:end]
+                record = bytes.fromhex("c00c000100010000003c0004") + socket.inet_aton(target)
+                dns.sendto(query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question + record, address)
+
+        listener = threading.Thread(target=answer)
+        run("ip", "netns", "add", peer)
+        listener.start()
+        try:
+            resolv.write_text("nameserver 127.0.0.17\n")
+            run("ip", "link", "add", "qa-uplink", "type", "veth", "peer", "name", "qa-other", "netns", peer)
+            run("ip", "addr", "add", "192.0.2.1/24", "dev", "qa-uplink")
+            run("ip", "link", "set", "qa-uplink", "up")
+            remote("ip", "addr", "add", "192.0.2.2/24", "dev", "qa-other")
+            remote("ip", "link", "set", "qa-other", "up")
+            run("ip", "route", "add", "default", "via", "192.0.2.2")
+            remote("ip", "link", "set", "lo", "up")
+            remote("ip", "addr", "add", target + "/32", "dev", "lo")
+            remote("ip", "link", "add", "qa-wg", "type", "wireguard")
+            remote("wg", "set", "qa-wg", "listen-port", "51820", "private-key", str(server_key),
+                   "peer", public(private), "allowed-ips", "10.77.0.2/32")
+            remote("ip", "addr", "add", "10.77.0.1/24", "dev", "qa-wg")
+            remote("ip", "link", "set", "qa-wg", "up")
+            remote("nft", "add", "table", "inet", "test")
+            remote("nft", "add", "chain", "inet", "test", "input", "{ type filter hook input priority 0; }")
+            remote("nft", "add", "rule", "inet", "test", "input", "iifname", "qa-other", "ip", "daddr", target, "drop")
+            config = (f"[Interface]\nPrivateKey={private.strip()}\nAddress=10.77.0.2/32\n"
+                      f"[Peer]\nPublicKey={public(server_key.read_text())}\nEndpoint=192.0.2.2:51820\nAllowedIPs={target}/32\n")
+            import_config(config)
+            assert state(client)["wireguard_imported"]
+            assert Path("/var/lib/spodpi/wireguard.conf").stat().st_mode & 0o777 == 0o600
+            rejected(lambda: import_config(config.replace("[Peer]", "PostUp=id\n[Peer]")), "yönerge")
+            call(client, "Start", {**profile, "wireguard": True})
+            assert state(client)["wireguard_active"]
+            try:
+                run("ping", "-n", "-c", "2", "-W", "2", target)
+            except subprocess.CalledProcessError:
+                print(run("wg", "show", "spodpi-wg", "transfer"), remote("wg", "show", "qa-wg", "transfer"),
+                      run("nft", "list", "table", "inet", "spodpi_wg"),
+                      run("nstat", "-az", "TcpExtIPReversePathFilter", "IpInAddrErrors"),
+                      run("sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.spodpi-wg.rp_filter"), flush=True)
+                raise
+            assert int(run("wg", "show", "spodpi-wg", "latest-handshakes").split()[1]) > 0
+            rejected(lambda: call(client, "RemoveWireguardConfig"), "durdurun")
+            call(client, "Stop")
+            call(client, "RemoveWireguardConfig")
+            assert not state(client)["wireguard_imported"]
+            assert "table inet spodpi_wg" not in tables()
+            print("WireGuard: imported profile, encrypted peer handshake, tunneled ping and cleanup verified", flush=True)
+        finally:
+            done.set()
+            listener.join()
+            resolv.write_bytes(before)
+            run("ip", "netns", "delete", peer)
+            server_key.unlink()
 
 def user_case(mode):
     subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000", "--clear-groups",
@@ -192,6 +280,28 @@ try:
         finally:
             daemon_resolved.terminate()
             daemon_resolved.wait(timeout=5)
+    if shutil.which("wg"):
+        wireguard_roundtrip(client, profile, resolv)
+
+    slow_worker = FIXTURE.replace(b"import time", b"import time\ntime.sleep(1)")
+    install("ciadpi", slow_worker)
+    pins(application_motor=slow_worker)
+    selected = {**profile, "dpi_method": "multisplit_sni"}
+    starter = threading.Thread(target=lambda: call(bus(), "Start", selected))
+    starter.start()
+    for _ in range(50):
+        if state(client)["activating"]:
+            break
+        time.sleep(.02)
+    else:
+        raise AssertionError("Status did not expose pending activation")
+    starter.join()
+    assert state(client)["active_dpi_method"] == "multisplit_sni"
+    call(client, "Stop")
+    assert state(client)["active_dpi_method"] is None
+    install("ciadpi", FIXTURE)
+    pins()
+
     trend = []
     for cycle in range(36):
         call(client, "Start", profile)
@@ -218,10 +328,10 @@ try:
     pins(bad=True)
     rejected(lambda: call(client, "Start", {**split, "applications": True}), "SHA-256 uyuşmuyor")
     assert state(client)["traffic_mode"] == "split" and hostlist.is_file()
-    broken_worker = b"#!/bin/sh\nexit 17\n"
+    broken_worker = b"#!/bin/sh\necho motor-fixture-stderr >&2\nexit 17\n"
     pins(application_motor=broken_worker)
     install("ciadpi", broken_worker)
-    rejected(lambda: call(client, "Start", {**split, "applications": True}), "Motor başlatma sırasında kapandı")
+    rejected(lambda: call(client, "Start", {**split, "applications": True}), "motor-fixture-stderr")
     assert state(client)["active"] and state(client)["proxy_port"] is None
     assert hostlist.read_bytes() == b"target.example\n"
     install("ciadpi", FIXTURE)
@@ -241,9 +351,9 @@ try:
     assert set(tables()) - set(baseline) == {"table inet spodpi_dpi"} and not hostlist.exists()
     workers = run("ps", "-o", "args=", "--ppid", str(daemon.pid))
     assert "nfqws " in workers and "--hostlist" not in workers and "ciadpi " not in workers
-    call(client, "Start", {**apps_only, "applications": False})
-    assert state(client)["traffic_mode"] == "split" and state(client)["proxy_port"] is None
-    assert tables() == baseline and not hostlist.exists()
+    rejected(lambda: call(client, "Start", {**apps_only, "applications": False}), "En az bir servis")
+    assert state(client)["traffic_mode"] == "system" and state(client)["active"]
+    assert set(tables()) - set(baseline) == {"table inet spodpi_dpi"} and not hostlist.exists()
     call(client, "Start", split)
     assert state(client)["traffic_mode"] == "split" and hostlist.read_bytes() == b"target.example\n"
     call(client, "Stop")

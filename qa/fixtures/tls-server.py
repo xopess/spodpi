@@ -45,8 +45,12 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
 
 class TlsDnsHandler(socketserver.StreamRequestHandler):
     def handle(self):
-        size = self.rfile.read(2)
-        if len(size) == 2:
+        with (root / "connections").open("ab") as connections:
+            connections.write(b".")
+        for _ in range(2 if mode == "dot-persistent" else 1):
+            size = self.rfile.read(2)
+            if len(size) != 2:
+                return
             output = dns_response(self.rfile.read(struct.unpack("!H", size)[0]))
             self.wfile.write(struct.pack("!H", len(output)) + output)
 

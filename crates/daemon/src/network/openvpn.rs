@@ -25,9 +25,7 @@ use tokio::{
 const INTERFACE: &str = "spodpi-ovpn";
 const ALIAS: &str = "spodpi-ovpn";
 const TABLE: &str = "spodpi_ovpn";
-const MARK: &str = "0x00100000";
-const MASK: &str = "0x00100000/0x00100000";
-const OUTER_MARK_DEC: &str = "524288"; // 0x00080000 == crate::engines::OVPN_OUTER_MARK
+use super::OVPN_MARK as MARK;
 const ROUTE_TABLE: &str = "42148";
 const PRIORITY: &str = "14218";
 const ROUTE_PROTOCOL: &str = "214";
@@ -101,6 +99,7 @@ pub struct OpenvpnSummary {
 struct SanitizedOvpn {
     rendered: String,
     remote_ips: BTreeSet<IpAddr>,
+    server: String,
 }
 
 #[derive(Deserialize)]
@@ -218,11 +217,7 @@ fn sanitize_profile_name(raw: &str) -> Result<String> {
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .trim();
-    let name = if base.is_empty() {
-        "profil.ovpn"
-    } else {
-        base
-    };
+    let name = if base.is_empty() { "profil.ovpn" } else { base };
     ensure!(
         name.len() <= 96 && !name.chars().any(char::is_control),
         "Geçersiz OpenVPN profil adı"
@@ -278,6 +273,7 @@ fn sanitize_ovpn(raw: &str, auth_path: Option<&Path>) -> Result<SanitizedOvpn> {
     let mut output = String::new();
     let mut active_tag: Option<String> = None;
     let mut has_remote = false;
+    let mut primary_server = String::new();
     let mut needs_auth = false;
     let mut remote_ips = BTreeSet::new();
 
@@ -333,7 +329,9 @@ fn sanitize_ovpn(raw: &str, auth_path: Option<&Path>) -> Result<SanitizedOvpn> {
 
         match directive.as_str() {
             "dev" | "dev-type" | "dev-node" | "daemon" | "persist-tun" | "route-nopull"
-            | "route-noexec" | "redirect-gateway" | "script-security" | "mark" => continue,
+            | "route-noexec" | "redirect-gateway" | "script-security" | "mark" | "route"
+            | "route-ipv6" | "route-method" | "route-delay" | "route-metric" | "route-gateway"
+            | "block-outside-dns" | "register-dns" | "verb" => continue,
             "auth-user-pass" => {
                 needs_auth = true;
                 continue;
@@ -343,6 +341,12 @@ fn sanitize_ovpn(raw: &str, auth_path: Option<&Path>) -> Result<SanitizedOvpn> {
                     bail!("OpenVPN 'remote' satırında sunucu adresi eksik");
                 };
                 has_remote = true;
+                if primary_server.is_empty() {
+                    primary_server = match args.get(1) {
+                        Some(port) => format!("{host}:{port}"),
+                        None => (*host).to_owned(),
+                    };
+                }
                 if let Ok(ip) = host.parse::<IpAddr>() {
                     remote_ips.insert(ip);
                 }
@@ -372,7 +376,8 @@ fn sanitize_ovpn(raw: &str, auth_path: Option<&Path>) -> Result<SanitizedOvpn> {
     output.push_str("dev-type tun\n");
     output.push_str("script-security 1\n");
     output.push_str("route-nopull\n");
-    output.push_str(&format!("mark {OUTER_MARK_DEC}\n"));
+    output.push_str("route-noexec\n");
+    output.push_str(&format!("mark {}\n", super::OVPN_OUTER_MARK));
     output.push_str("auth-nocache\n");
     if let Some(auth_path) = auth_path {
         let auth_str = auth_path
@@ -388,12 +393,14 @@ fn sanitize_ovpn(raw: &str, auth_path: Option<&Path>) -> Result<SanitizedOvpn> {
     Ok(SanitizedOvpn {
         rendered: output,
         remote_ips,
+        server: primary_server,
     })
 }
 
 pub struct OpenVpn {
     child: Child,
     refresh: Option<JoinHandle<()>>,
+    server: String,
 }
 
 impl OpenVpn {
@@ -438,7 +445,7 @@ impl OpenVpn {
                 "--log",
                 log_path.to_str().context("OpenVPN günlük yolu")?,
                 "--verb",
-                "3",
+                "2",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -454,6 +461,9 @@ impl OpenVpn {
                 enabled.0 || enabled.1,
                 "OpenVPN arayüzüne IPv4 veya IPv6 adresi atanmadı"
             );
+            if enabled.0 {
+                super::enable_mark_validation(INTERFACE).await?;
+            }
 
             for (has_address, family) in [(enabled.0, "-4"), (enabled.1, "-6")] {
                 if has_address {
@@ -480,7 +490,7 @@ impl OpenVpn {
                             "pref",
                             PRIORITY,
                             "fwmark",
-                            MASK,
+                            &format!("{MARK:#x}/{MARK:#x}"),
                             "lookup",
                             ROUTE_TABLE,
                             "protocol",
@@ -496,24 +506,30 @@ impl OpenVpn {
                     install_system_nft(enabled).await?;
                     None
                 }
-                Some(selected) => Some(
-                    install_split_nft(selected, &sanitized.remote_ips, enabled).await?,
-                ),
+                Some(selected) => {
+                    Some(install_split_nft(selected, &sanitized.remote_ips, enabled).await?)
+                }
             };
             Ok::<_, anyhow::Error>(refresh)
         }
         .await;
 
         match result {
-            Ok(refresh) => Ok(Self { child, refresh }),
+            Ok(refresh) => Ok(Self {
+                child,
+                refresh,
+                server: sanitized.server,
+            }),
             Err(error) => {
-                if child.try_wait().ok().flatten().is_none() {
-                    let _ = child.kill().await;
-                }
+                let _ = process::stop_child(&mut child).await;
                 let _ = cleanup().await;
                 Err(error)
             }
         }
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
     }
 
     pub fn running(&mut self) -> Result<bool> {
@@ -525,18 +541,17 @@ impl OpenVpn {
             refresh.abort();
             let _ = refresh.await;
         }
-        if self.child.try_wait()?.is_none() {
-            let _ = self.child.kill().await;
-            let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
-        }
-        cleanup().await
+        let stopped = process::stop_child(&mut self.child).await;
+        stopped.and(cleanup().await)
     }
 }
 
 async fn wait_connected(child: &mut Child, log_path: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let log = fs::read_to_string(log_path).unwrap_or_default();
+        let log = tokio::fs::read_to_string(log_path)
+            .await
+            .unwrap_or_default();
         if log.contains("AUTH_FAILED") {
             bail!("OpenVPN kimlik doğrulaması başarısız oldu (kullanıcı adı veya parola hatalı)");
         }
@@ -590,26 +605,31 @@ async fn detect_families() -> Result<(bool, bool)> {
 }
 
 async fn install_system_nft(enabled: (bool, bool)) -> Result<()> {
-    let outer = crate::engines::OVPN_OUTER_MARK;
+    let outer = super::OVPN_OUTER_MARK;
     let mut batch = format!(
         "create table inet {TABLE}\n\
          add chain inet {TABLE} spodpi_owned\n\
          add set inet {TABLE} bypass4 {{ type ipv4_addr; flags interval; elements = {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} }}\n\
          add set inet {TABLE} bypass6 {{ type ipv6_addr; flags interval; elements = {{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }} }}\n\
          add chain inet {TABLE} output {{ type route hook output priority mangle - 10; policy accept; }}\n\
+         add chain inet {TABLE} prerouting {{ type filter hook prerouting priority mangle; policy accept; }}\n\
+         add rule inet {TABLE} prerouting iifname \"{INTERFACE}\" ct direction reply ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n\
          add chain inet {TABLE} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
          add rule inet {TABLE} postrouting oifname \"{INTERFACE}\" masquerade\n"
     );
     if enabled.0 {
         batch.push_str(&format!(
-            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer} == 0 ip daddr != @bypass4 meta mark set meta mark | {MARK}\n"
+            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ip daddr != @bypass4 ct mark set ct mark | {MARK:#x}\n"
         ));
     }
     if enabled.1 {
         batch.push_str(&format!(
-            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer} == 0 ip6 daddr != @bypass6 meta mark set meta mark | {MARK}\n"
+            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr != @bypass6 ct mark set ct mark | {MARK:#x}\n"
         ));
     }
+    batch.push_str(&format!(
+        "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ct direction original ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n"
+    ));
     process::nft_batch(&batch).await
 }
 
@@ -624,41 +644,34 @@ async fn install_split_nft(
         !resolved.is_empty(),
         "OpenVPN için seçili hedeflerin IP adresleri çözülemedi"
     );
-    let outer = crate::engines::OVPN_OUTER_MARK;
+    let outer = super::OVPN_OUTER_MARK;
     let initial = format!(
         "create table inet {TABLE}\n\
          add chain inet {TABLE} spodpi_owned\n\
          add set inet {TABLE} targets4 {{ type ipv4_addr; flags timeout; }}\n\
          add set inet {TABLE} targets6 {{ type ipv6_addr; flags timeout; }}\n\
          add chain inet {TABLE} output {{ type route hook output priority mangle - 10; policy accept; }}\n\
+         add chain inet {TABLE} prerouting {{ type filter hook prerouting priority mangle; policy accept; }}\n\
+         add rule inet {TABLE} prerouting iifname \"{INTERFACE}\" ct direction reply ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n\
          add chain inet {TABLE} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
          add rule inet {TABLE} postrouting oifname \"{INTERFACE}\" masquerade\n\
-         add rule inet {TABLE} output meta mark & {outer} == 0 ip daddr @targets4 meta mark set meta mark | {MARK}\n\
-         add rule inet {TABLE} output meta mark & {outer} == 0 ip6 daddr @targets6 meta mark set meta mark | {MARK}\n"
+         add rule inet {TABLE} output meta mark & {outer:#x} == 0 ip daddr @targets4 ct mark set ct mark | {MARK:#x}\n\
+         add rule inet {TABLE} output meta mark & {outer:#x} == 0 ip6 daddr @targets6 ct mark set ct mark | {MARK:#x}\n\
+                 add rule inet {TABLE} output meta mark & {outer:#x} == 0 ct direction original ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n"
     );
-    process::nft_batch(&format!("{initial}{}", elements(&resolved))).await?;
+    process::nft_batch(&format!("{initial}{}", super::elements(TABLE, &resolved))).await?;
     let domains = domains.clone();
     let excluded = excluded_ips.clone();
     Ok(tokio::spawn(async move {
         let mut current = resolved;
         loop {
-            let now = Instant::now();
-            let interval = current
-                .values()
-                .min()
-                .and_then(|expiry| expiry.checked_duration_since(now))
-                .unwrap_or(Duration::from_secs(10))
-                .clamp(Duration::from_secs(1), Duration::from_secs(45));
-            sleep(interval).await;
+            sleep(super::refresh_interval(&current)).await;
             let updated = resolve(&resolver, &domains, &excluded, enabled).await;
             if updated.is_empty() {
                 current.clear();
                 continue;
             }
-            let batch = format!(
-                "flush set inet {TABLE} targets4\nflush set inet {TABLE} targets6\n{}",
-                elements(&updated)
-            );
+            let batch = super::elements(TABLE, &updated);
             match process::nft_batch(&batch).await {
                 Ok(()) => current = updated,
                 Err(error) => tracing::warn!(%error, "OpenVPN IP kümeleri yenilenemedi"),
@@ -732,24 +745,6 @@ fn routable(ip: IpAddr) -> bool {
     }
 }
 
-fn elements(addresses: &BTreeMap<IpAddr, Instant>) -> String {
-    use std::fmt::Write;
-    let now = Instant::now();
-    let mut batch = String::new();
-    for (ip, expiry) in addresses {
-        let Some(ttl) = expiry.checked_duration_since(now) else {
-            continue;
-        };
-        let set = if ip.is_ipv4() { "targets4" } else { "targets6" };
-        let secs = ttl.as_secs().clamp(1, 300);
-        let _ = writeln!(
-            batch,
-            "add element inet {TABLE} {set} {{ {ip} timeout {secs}s }}"
-        );
-    }
-    batch
-}
-
 pub async fn cleanup() -> Result<()> {
     for path in [runtime_conf_path(), runtime_log_path()] {
         let _ = fs::remove_file(path);
@@ -768,7 +763,7 @@ pub async fn cleanup() -> Result<()> {
                     "pref",
                     PRIORITY,
                     "fwmark",
-                    MASK,
+                    &format!("{MARK:#x}/{MARK:#x}"),
                     "lookup",
                     ROUTE_TABLE,
                     "protocol",
@@ -828,7 +823,22 @@ ZmFrZQ==
         assert!(ok.rendered.contains("dev spodpi-ovpn\n"));
         assert!(!ok.rendered.contains("dev tun0"));
         assert!(ok.rendered.contains("route-nopull\n"));
+        assert!(ok.rendered.contains("route-noexec\n"));
         assert!(ok.rendered.contains("script-security 1\n"));
+
+        let with_routes = format!(
+            "{SAMPLE_OVPN}route-method exe\nroute-delay 0\nroute 0.0.0.0 0.0.0.0\nverb 1\n"
+        );
+        let cleaned = sanitize_ovpn(
+            &with_routes,
+            Some(Path::new("/var/lib/spodpi/openvpn.auth")),
+        )
+        .expect("commercial ovpn with static route");
+        assert!(!cleaned.rendered.contains("route-method"));
+        assert!(!cleaned.rendered.contains("route-delay"));
+        assert!(!cleaned.rendered.contains("route 0.0.0.0"));
+        assert!(!cleaned.rendered.contains("verb 1"));
+        assert!(cleaned.rendered.contains("route-noexec\n"));
         assert!(
             ok.rendered
                 .contains("auth-user-pass /var/lib/spodpi/openvpn.auth\n")

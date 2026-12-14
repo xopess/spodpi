@@ -1,9 +1,11 @@
+mod profile;
 use crate::process::{self, ETC};
 use anyhow::{Context, Result, bail, ensure};
 use hickory_resolver::{
     TokioResolver,
     proto::rr::{RData, RecordType},
 };
+pub use profile::{imported, remove, save};
 use serde::Deserialize;
 use spodpi_core::domain::Domain;
 use std::{
@@ -20,8 +22,7 @@ use tokio::{
 const INTERFACE: &str = "spodpi-wg";
 const ALIAS: &str = "spodpi-wg";
 const TABLE: &str = "spodpi_wg";
-const MARK: &str = "0x00200000";
-const MASK: &str = "0x00200000/0x00200000";
+use super::WG_MARK as MARK;
 const ROUTE_TABLE: &str = "42147";
 const PRIORITY: &str = "14217";
 const ROUTE_PROTOCOL: &str = "214";
@@ -69,20 +70,43 @@ impl Peer {
     }
 }
 
+fn legacy_profile() -> Result<profile::Profile> {
+    let peer = Peer::read()?;
+    let private = Path::new(ETC).join("wireguard.key");
+    process::ensure_root_file(&private)?;
+    use std::os::unix::fs::PermissionsExt;
+    ensure!(
+        std::fs::metadata(&private)?.permissions().mode() & 0o077 == 0,
+        "WireGuard özel anahtarı yalnızca root tarafından okunabilmeli"
+    );
+    let private = std::fs::read_to_string(private)?;
+    let addresses = peer
+        .address_v4
+        .into_iter()
+        .chain(peer.address_v6)
+        .collect::<Vec<_>>()
+        .join(",");
+    profile::Profile::parse(&format!(
+        "[Interface]\nPrivateKey={}\nAddress={addresses}\n[Peer]\nPublicKey={}\nEndpoint={}\nAllowedIPs=0.0.0.0/0,::/0\nPersistentKeepalive=25",
+        private.trim(),
+        peer.public_key,
+        peer.endpoint
+    ))
+}
+
 pub struct WireGuard {
     refresh: JoinHandle<()>,
+    server: String,
 }
 
 impl WireGuard {
     pub async fn start(domains: &BTreeSet<Domain>) -> Result<Self> {
-        let peer = Peer::read()?;
-        let private = Path::new(ETC).join("wireguard.key");
-        process::ensure_root_file(&private)?;
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            std::fs::metadata(&private)?.permissions().mode() & 0o077 == 0,
-            "WireGuard özel anahtarı yalnızca root tarafından okunabilmeli"
-        );
+        let profile = match profile::load()? {
+            Some(profile) => profile,
+            None => legacy_profile()?,
+        };
+        let endpoint = profile.endpoint().await?;
+        let server = profile.server();
         let _ = process::tool("wg")?;
         let _ = process::tool("nft")?;
         for family in ["-4", "-6"] {
@@ -107,56 +131,61 @@ impl WireGuard {
         .await?;
         let result = async {
             process::run("ip", &["link", "set", "dev", INTERFACE, "alias", ALIAS]).await?;
-            process::run("wg", &["set", INTERFACE, "private-key", private.to_str().context("WireGuard anahtar yolu")?,
-                "peer", &peer.public_key, "endpoint", &peer.endpoint.to_string(),
-                "allowed-ips", "0.0.0.0/0,::/0", "persistent-keepalive", "25"]).await?;
-            for (address, family) in [(&peer.address_v4, "-4"), (&peer.address_v6, "-6")] {
-                if let Some(address) = address {
-                    process::run("ip", &[family, "address", "add", address, "dev", INTERFACE, "noprefixroute"]).await?;
-                }
+            profile.configure(INTERFACE,endpoint).await?;
+            if profile.addresses.iter().any(|net| net.addr().is_ipv4()) {
+                super::enable_mark_validation(INTERFACE).await?;
+            }
+            for address in &profile.addresses {
+                process::run("ip", &["address","add",&address.to_string(),"dev",INTERFACE,"noprefixroute"]).await?;
+            }
+            if let Some(mtu) = profile.mtu {
+                process::run("ip", &["link","set","dev",INTERFACE,"mtu",&mtu.to_string()]).await?;
             }
             process::run("ip", &["link", "set", "dev", INTERFACE, "up"]).await?;
             let resolver = TokioResolver::builder_tokio()?.build()?;
-            let enabled = (peer.address_v4.is_some(), peer.address_v6.is_some());
-            let resolved = resolve(&resolver, domains, peer.endpoint.ip(), enabled).await;
+            let enabled = (profile.addresses.iter().any(|a| a.addr().is_ipv4()),profile.addresses.iter().any(|a| a.addr().is_ipv6()));
+            let resolved = resolve(&resolver, domains, endpoint.ip(), enabled, &profile.allowed).await;
             ensure!(!resolved.is_empty(), "WireGuard için seçili hedeflerin IP adresleri çözülemedi");
             for (has_address, family) in [(enabled.0, "-4"), (enabled.1, "-6")] {
                 if has_address {
-                    process::run("ip", &[family, "route", "add", "default", "dev", INTERFACE, "table", ROUTE_TABLE]).await?;
-                    process::run("ip", &[family, "rule", "add", "pref", PRIORITY, "fwmark", MASK, "lookup", ROUTE_TABLE, "protocol", ROUTE_PROTOCOL]).await?;
+                    process::run("ip", &[family, "route", "add", "default", "dev", INTERFACE, "table", ROUTE_TABLE, "proto", ROUTE_PROTOCOL]).await?;
+                    process::run("ip", &[family, "rule", "add", "pref", PRIORITY, "fwmark", &format!("{MARK:#x}/{MARK:#x}"), "lookup", ROUTE_TABLE, "protocol", ROUTE_PROTOCOL]).await?;
                 }
             }
+            let outer = super::WG_OUTER_MARK;
             let initial = format!(
-                "create table inet {TABLE}\n                 add chain inet {TABLE} spodpi_owned\n                 add set inet {TABLE} targets4 {{ type ipv4_addr; flags timeout; }}\n                 add set inet {TABLE} targets6 {{ type ipv6_addr; flags timeout; }}\n                 add chain inet {TABLE} output {{ type route hook output priority mangle - 10; policy accept; }}\n                 add rule inet {TABLE} output ip daddr @targets4 meta mark set meta mark | {MARK}\n                 add rule inet {TABLE} output ip6 daddr @targets6 meta mark set meta mark | {MARK}\n"
+                "create table inet {TABLE}\n                 add chain inet {TABLE} spodpi_owned\n                 add set inet {TABLE} targets4 {{ type ipv4_addr; flags timeout; }}\n                 add set inet {TABLE} targets6 {{ type ipv6_addr; flags timeout; }}\n                 add chain inet {TABLE} output {{ type route hook output priority mangle - 10; policy accept; }}\n                 add chain inet {TABLE} prerouting {{ type filter hook prerouting priority mangle; policy accept; }}\n                 add rule inet {TABLE} prerouting iifname \"{INTERFACE}\" ct direction reply ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n                 add chain inet {TABLE} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n                 add rule inet {TABLE} postrouting oifname \"{INTERFACE}\" masquerade\n                 add rule inet {TABLE} output meta mark & {outer:#x} == 0 ip daddr @targets4 ct mark set ct mark | {MARK:#x}\n                 add rule inet {TABLE} output meta mark & {outer:#x} == 0 ip6 daddr @targets6 ct mark set ct mark | {MARK:#x}\n\
+                 add rule inet {TABLE} output meta mark & {outer:#x} == 0 ct direction original ct mark & {MARK:#x} != 0 meta mark set meta mark | {MARK:#x}\n"
             );
-            process::nft_batch(&format!("{initial}{}", elements(&resolved))).await?;
+            process::nft_batch(&format!("{initial}{}", super::elements(TABLE, &resolved))).await?;
             let domains = domains.clone();
             let refresh = tokio::spawn(async move {
                 let mut current = resolved;
                 loop {
-                    let now = Instant::now();
-                    let interval = current.values().min().and_then(|expiry| expiry.checked_duration_since(now))
-                        .unwrap_or(Duration::from_secs(10)).clamp(Duration::from_secs(1), Duration::from_secs(45));
-                    sleep(interval).await;
-                    let updated = resolve(&resolver, &domains, peer.endpoint.ip(), enabled).await;
+                    sleep(super::refresh_interval(&current)).await;
+                    let updated = resolve(&resolver, &domains, endpoint.ip(), enabled, &profile.allowed).await;
                     if updated.is_empty() {
                         current.clear();
                         continue;
                     }
-                    let batch = format!("flush set inet {TABLE} targets4\nflush set inet {TABLE} targets6\n{}", elements(&updated));
+                    let batch = super::elements(TABLE, &updated);
                     match process::nft_batch(&batch).await {
                         Ok(()) => current = updated,
                         Err(error) => tracing::warn!(%error, "WireGuard IP kümeleri yenilenemedi"),
                     }
                 }
             });
-            Ok(Self { refresh })
+            Ok(Self { refresh, server })
         }.await;
         if result.is_err() {
             let _ = cleanup().await;
             let _ = process::run("ip", &["link", "delete", "dev", INTERFACE]).await;
         }
         result
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
     }
 
     pub async fn stop(self) -> Result<()> {
@@ -171,6 +200,7 @@ async fn resolve(
     domains: &BTreeSet<Domain>,
     endpoint: IpAddr,
     enabled: (bool, bool),
+    allowed: &[ipnet::IpNet],
 ) -> BTreeMap<IpAddr, Instant> {
     let resolver = resolver.clone();
     let mut tasks = tokio::task::JoinSet::new();
@@ -199,7 +229,7 @@ async fn resolve(
                 RData::AAAA(address) => IpAddr::V6(address.0),
                 _ => continue,
             };
-            if ip != endpoint && routable(ip) {
+            if ip != endpoint && routable(ip) && allowed.iter().any(|net| net.contains(&ip)) {
                 resolved
                     .entry(ip)
                     .and_modify(|previous: &mut Instant| *previous = (*previous).min(expiry))
@@ -232,30 +262,25 @@ fn routable(ip: IpAddr) -> bool {
     }
 }
 
-fn elements(addresses: &BTreeMap<IpAddr, Instant>) -> String {
-    use std::fmt::Write;
-    let now = Instant::now();
-    let mut batch = String::new();
-    for (ip, expiry) in addresses {
-        let Some(ttl) = expiry.checked_duration_since(now) else {
-            continue;
-        };
-        let set = if ip.is_ipv4() { "targets4" } else { "targets6" };
-        let secs = ttl.as_secs().clamp(1, 300);
-        let _ = writeln!(
-            batch,
-            "add element inet {TABLE} {set} {{ {ip} timeout {secs}s }}"
-        );
-    }
-    batch
-}
-
 pub async fn cleanup() -> Result<()> {
     let rules = crate::engines::remove_table(TABLE).await;
     let link = super::remove_link(INTERFACE, ALIAS).await;
     let mut error = None;
     if process::tool("ip").is_ok() {
         for family in ["-4", "-6"] {
+            let _ = process::output(
+                "ip",
+                &[
+                    family,
+                    "route",
+                    "flush",
+                    "table",
+                    ROUTE_TABLE,
+                    "proto",
+                    ROUTE_PROTOCOL,
+                ],
+            )
+            .await;
             match process::output(
                 "ip",
                 &[
@@ -265,7 +290,7 @@ pub async fn cleanup() -> Result<()> {
                     "pref",
                     PRIORITY,
                     "fwmark",
-                    MASK,
+                    &format!("{MARK:#x}/{MARK:#x}"),
                     "lookup",
                     ROUTE_TABLE,
                     "protocol",

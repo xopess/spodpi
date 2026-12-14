@@ -12,9 +12,11 @@ anyhow.workspace = true
 adw = { package = "libadwaita", version = "0.9" }
 fluent-bundle = "0.16"
 libc.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
+tempfile = "3.27"
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -36,12 +38,13 @@ assets = [
     ["../../packaging/systemd/spodpi-daemon.service", "usr/lib/systemd/system/", "644"],
     ["../../packaging/systemd/spodpi-boot.service", "usr/lib/systemd/system/", "644"],
     { dest = "usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service", link_name = "../spodpi-boot.service" },
+    ["../../packaging/systemd/60-spodpi-wireguard.conf", "usr/lib/sysctl.d/", "644"],
     ["../../packaging/systemd/spodpi.conf", "usr/lib/sysusers.d/", "644"],
     ["../../packaging/dbus/io.github.spodpi.Spodpi.conf", "usr/share/dbus-1/system.d/", "644"],
     ["../../packaging/dbus/io.github.spodpi.Spodpi.service", "usr/share/dbus-1/system-services/", "644"],
     ["../../packaging/polkit/io.github.spodpi.Spodpi.policy", "usr/share/polkit-1/actions/", "644"],
     ["../../packaging/io.github.spodpi.Spodpi.desktop", "usr/share/applications/", "644"],
-    ["../../assets/io.github.spodpi.Spodpi.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../../assets/io.github.spodpi.Spodpi.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["../../README.md", "usr/share/doc/spodpi/README.md", "644"],
     ["../../THIRD_PARTY_NOTICES.txt", "usr/share/doc/spodpi/THIRD_PARTY_NOTICES.txt", "644"],
 ]

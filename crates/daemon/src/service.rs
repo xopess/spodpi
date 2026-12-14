@@ -15,7 +15,7 @@ use spodpi_updater::{
     releases::UpdateConfig,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,6 +30,9 @@ use zbus::{Variant, fdo, names::OwnedUniqueName};
 #[derive(Clone)]
 pub struct Control {
     data: Arc<Mutex<State>>,
+    lifecycle: Arc<Mutex<()>>,
+    inspection: Arc<Mutex<Option<NetworkInspection>>>,
+    authorized_clients: Arc<Mutex<HashSet<(OwnedUniqueName, u32)>>>,
 }
 
 struct Client {
@@ -37,7 +40,17 @@ struct Client {
     uid: u32,
 }
 
+struct NetworkInspection {
+    revision: u64,
+    checked: std::time::Instant,
+    dns: spodpi_core::ipc::DnsEnvironment,
+    openvpn: crate::network::openvpn::OpenvpnSummary,
+    wireguard_imported: bool,
+}
+
 struct State {
+    activating: bool,
+    network_revision: u64,
     active: Option<Active>,
     job: Option<Job>,
     catalog: Catalog,
@@ -118,6 +131,7 @@ impl State {
     }
 
     async fn stop(&mut self) -> Result<()> {
+        self.network_revision += 1;
         if let Some(active) = self.active.take() {
             let uid = active.owner_uid;
             if let Err(error) = active.stop().await {
@@ -163,17 +177,21 @@ impl State {
             self.record(uid, "Temel ölçümü iyileştiren bir strateji bulunamadı");
         }
     }
+}
 
-    async fn activate(&mut self, bus: &zbus::Connection, uid: u32, profile: Profile) -> Result<()> {
-        self.reap_job().await;
-        ensure!(self.job.is_none(), "Strateji araması sürüyor");
+impl Control {
+    async fn activate(&self, bus: &zbus::Connection, uid: u32, profile: Profile) -> Result<()> {
+        let mut state = self.data.lock().await;
+        state.reap_job().await;
+        ensure!(state.job.is_none(), "Strateji araması sürüyor");
         ensure!(
-            self.active
+            state
+                .active
                 .as_ref()
                 .is_none_or(|current| current.owner_uid == uid),
             "Ağ profili başka bir kullanıcının denetiminde"
         );
-        let (plan, domains) = profile.activation(&self.catalog)?;
+        let (plan, domains) = profile.activation(&state.catalog)?;
         ensure!(
             !((profile.wireguard || profile.openvpn)
                 && plan == DpiPlan::Legacy(EngineKind::Zapret)
@@ -181,17 +199,19 @@ impl State {
             "VPN tüneli ile ağ ad alanı yedeği birlikte kullanılamaz"
         );
         ActiveEngines::preflight(plan)?;
-        let previous = self.active.as_ref().map(|active| active.profile.clone());
-        self.stop().await?;
+        let previous = state.active.as_ref().map(|active| active.profile.clone());
+        let account = state.account;
+        state.stop().await?;
+        state.activating = true;
+        drop(state);
         let mut dns = None;
         let mut wireguard = None;
         let mut openvpn = None;
-        let scoped_domains = (plan != DpiPlan::System).then_some(&domains);
+        let scoped_domains = (profile.traffic_mode != TrafficMode::System).then_some(&domains);
         let result = async {
             if profile.dns != DnsMode::Off {
-                dns = Some(
-                    Dns::start(bus, profile.dns, profile.dns_provider, scoped_domains).await?,
-                );
+                dns =
+                    Some(Dns::start(bus, profile.dns, profile.dns_provider, scoped_domains).await?);
             }
             if profile.wireguard {
                 wireguard = Some(WireGuard::start(&domains).await?);
@@ -207,7 +227,7 @@ impl State {
                     dpi_method: profile.dpi_method,
                     quic_mode: profile.quic_mode,
                     scope: Scope::Host,
-                    account: self.account,
+                    account,
                     unfiltered: false,
                 },
             )
@@ -216,7 +236,10 @@ impl State {
         .await;
         match result {
             Ok(engine) => {
-                self.active = Some(Active {
+                let mut state = self.data.lock().await;
+                state.activating = false;
+                state.network_revision += 1;
+                state.active = Some(Active {
                     owner_uid: uid,
                     engine,
                     profile,
@@ -224,8 +247,8 @@ impl State {
                     wireguard,
                     openvpn,
                 });
-                self.errors.remove(&uid);
-                self.record(uid, "Ağ profili etkinleştirildi");
+                state.errors.remove(&uid);
+                state.record(uid, "Ağ profili etkinleştirildi");
                 Ok(())
             }
             Err(mut error) => {
@@ -243,14 +266,14 @@ impl State {
                 {
                     error = error.context(format!("Önceki profil yeniden açılamadı: {restore:#}"));
                 }
-                self.error(uid, &error);
+                let mut state = self.data.lock().await;
+                state.activating = false;
+                state.network_revision += 1;
+                state.error(uid, &error);
                 Err(error)
             }
         }
     }
-}
-
-impl Control {
     pub fn new(account: (u32, u32)) -> Self {
         let catalog = match load_catalog() {
             Ok(catalog) => catalog,
@@ -260,7 +283,12 @@ impl Control {
             }
         };
         Self {
+            lifecycle: Default::default(),
+            inspection: Default::default(),
+            authorized_clients: Default::default(),
             data: Arc::new(Mutex::new(State {
+                activating: false,
+                network_revision: 0,
                 active: None,
                 job: None,
                 catalog,
@@ -273,12 +301,81 @@ impl Control {
         }
     }
 
+    async fn inspect_network(
+        &self,
+        bus: &zbus::Connection,
+    ) -> (
+        spodpi_core::ipc::DnsEnvironment,
+        crate::network::openvpn::OpenvpnSummary,
+        bool,
+    ) {
+        let mut cached = self.inspection.lock().await;
+        let revision = self.data.lock().await.network_revision;
+        if let Some(entry) = &*cached
+            && entry.revision == revision
+            && entry.checked.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return (entry.dns, entry.openvpn.clone(), entry.wireguard_imported);
+        }
+        let dns = crate::network::dns::environment(bus)
+            .await
+            .unwrap_or_default();
+        let openvpn = crate::network::openvpn::summary();
+        let wireguard_imported = crate::network::wireguard::imported();
+        *cached = Some(NetworkInspection {
+            revision,
+            checked: std::time::Instant::now(),
+            dns,
+            openvpn: openvpn.clone(),
+            wireguard_imported,
+        });
+        (dns, openvpn, wireguard_imported)
+    }
+
+    async fn authorize(
+        &self,
+        bus: &zbus::Connection,
+        header: &zbus::message::Header<'_>,
+    ) -> fdo::Result<Client> {
+        let client = authenticated_client(bus, header).await.map_err(failed)?;
+        let key = (client.name.clone(), client.uid);
+        if self.authorized_clients.lock().await.contains(&key) {
+            return Ok(client);
+        }
+        let authorized = authorized_client(bus, header).await?;
+        self.authorized_clients
+            .lock()
+            .await
+            .insert((authorized.name.clone(), authorized.uid));
+        Ok(authorized)
+    }
+
     pub async fn tick(&self, connection: &zbus::Connection) -> Result<()> {
-        let bus = fdo::DBusProxy::new(connection).await?;
+        let mut stale = Vec::new();
+        {
+            let clients = self.authorized_clients.lock().await;
+            if !clients.is_empty() {
+                let dbus = fdo::DBusProxy::new(connection).await?;
+                for key in clients.iter() {
+                    if !dbus.name_has_owner(key.0.as_ref().into()).await? {
+                        stale.push(key.clone());
+                    }
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let mut clients = self.authorized_clients.lock().await;
+            for key in stale {
+                clients.remove(&key);
+            }
+        }
         let mut state = self.data.lock().await;
         state.reap_job().await;
         if let Some(job) = &state.job
-            && !bus.name_has_owner(job.owner.name.as_ref().into()).await?
+            && !fdo::DBusProxy::new(connection)
+                .await?
+                .name_has_owner(job.owner.name.as_ref().into())
+                .await?
         {
             job.cancel.send_replace(true);
         }
@@ -303,6 +400,7 @@ impl Control {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
         if let Some(job) = state.job.take() {
             job.cancel.send_replace(true);
@@ -324,31 +422,42 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<String> {
         let client = authenticated_client(bus, &header).await.map_err(failed)?;
-        let dns_environment = crate::network::dns::environment(bus)
-            .await
-            .unwrap_or_default();
-        let ovpn_summary = crate::network::openvpn::summary();
+        let (dns_environment, ovpn_summary, wireguard_imported) = self.inspect_network(bus).await;
         let mut state = self.data.lock().await;
         state.reap_job().await;
         let mut status = Status {
             autostart: read_autostart(client.uid).map_err(failed)?.is_some(),
             boot_autostart: Some(boot_profile_path().try_exists().map_err(failed)?),
             active: state.active.is_some(),
+            activating: state.activating,
             traffic_mode: Some(TrafficMode::Legacy),
             last_error: state.errors.get(&client.uid).cloned(),
             recommendation: state.recommendations.get(&client.uid).copied(),
             recommended_method: state.recommended_methods.get(&client.uid).copied(),
             dns_environment,
+            wireguard_imported,
             openvpn_profile: ovpn_summary.profile_name,
             openvpn_has_auth: ovpn_summary.has_auth,
             ..Status::default()
         };
         if let Some(active) = state.active.as_mut() {
+            status.active_dpi_method = active.profile.dpi_method;
             status.can_stop = active.owner_uid == client.uid;
             status.traffic_mode = Some(active.profile.traffic_mode);
             status.dns_active = active.dns.is_some();
+            status.dns_only_active = active.profile.dns_only;
             status.wireguard_active = active.wireguard.is_some();
             status.openvpn_active = active.openvpn.is_some();
+            status.connected_server = active
+                .openvpn
+                .as_ref()
+                .map(|openvpn| openvpn.server().to_owned())
+                .or_else(|| {
+                    active
+                        .wireguard
+                        .as_ref()
+                        .map(|wireguard| wireguard.server().to_owned())
+                });
             if status.can_stop {
                 status.proxy_port = active.engine.status().map_err(failed)?.proxy_port;
             }
@@ -371,11 +480,9 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
         let profile = Profile::from_request(json).map_err(failed)?;
-        let client = authorized_client(bus, &header).await?;
-        self.data
-            .lock()
-            .await
-            .activate(bus, client.uid, profile)
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
+        self.activate(bus, client.uid, profile)
             .await
             .map_err(failed)
     }
@@ -386,6 +493,7 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
         let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
         if state
             .active
@@ -405,7 +513,9 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
         let client = authenticated_client(bus, &header).await.map_err(failed)?;
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
+        state.network_revision += 1;
         if let Some(active) = state.active.as_mut() {
             if active.owner_uid != client.uid {
                 return Err(fdo::Error::AccessDenied(
@@ -422,6 +532,50 @@ impl Control {
         Ok(())
     }
 
+    async fn save_wireguard_config(
+        &self,
+        config: &str,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        if config.len() > 64 * 1024 {
+            return Err(fdo::Error::InvalidArgs(
+                "WireGuard profili 64 KiB sınırını aşıyor".into(),
+            ));
+        }
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
+        let mut state = self.data.lock().await;
+        if state.active.as_ref().is_some_and(|a| a.wireguard.is_some()) {
+            return Err(failed(
+                "WireGuard profilini değiştirmeden önce tüneli durdurun",
+            ));
+        }
+        crate::network::wireguard::save(config).map_err(failed)?;
+        state.network_revision += 1;
+        state.record(client.uid, "WireGuard profili doğrulandı ve kaydedildi");
+        Ok(())
+    }
+
+    async fn remove_wireguard_config(
+        &self,
+        #[zbus(connection)] bus: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
+        let mut state = self.data.lock().await;
+        if state.active.as_ref().is_some_and(|a| a.wireguard.is_some()) {
+            return Err(failed(
+                "WireGuard profilini kaldırmadan önce tüneli durdurun",
+            ));
+        }
+        crate::network::wireguard::remove().map_err(failed)?;
+        state.network_revision += 1;
+        state.record(client.uid, "İçe aktarılan WireGuard profili kaldırıldı");
+        Ok(())
+    }
+
     async fn save_openvpn_config(
         &self,
         json: &str,
@@ -434,8 +588,10 @@ impl Control {
             ));
         }
         let request: OpenvpnConfigRequest = serde_json::from_str(json).map_err(failed)?;
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
+        state.network_revision += 1;
         crate::network::openvpn::save_config(request).map_err(failed)?;
         state.record(client.uid, "OpenVPN profili doğrulandı ve kaydedildi");
         Ok(())
@@ -446,7 +602,8 @@ impl Control {
         #[zbus(connection)] bus: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
         if state
             .active
@@ -457,6 +614,7 @@ impl Control {
                 "OpenVPN profilini silmeden önce etkin bağlantıyı durdurun".into(),
             ));
         }
+        state.network_revision += 1;
         crate::network::openvpn::remove_config().map_err(failed)?;
         state.record(client.uid, "Kayıtlı OpenVPN profili kaldırıldı");
         Ok(())
@@ -469,9 +627,19 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
         let profile = Profile::from_request(json).map_err(failed)?;
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
+        let _operation = self.lifecycle.lock().await;
         let mut state = self.data.lock().await;
         state.reap_job().await;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.wireguard.is_some() || active.openvpn.is_some())
+        {
+            return Err(fdo::Error::Failed(
+                "Strateji aramadan önce etkin VPN profilini durdurun".into(),
+            ));
+        }
         if state.job.is_some() {
             return Err(fdo::Error::Failed("Strateji araması zaten sürüyor".into()));
         }
@@ -536,7 +704,7 @@ impl Control {
         #[zbus(connection)] bus: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
         let state = self.data.lock().await;
         let path = autostart_path(client.uid);
         if enabled {
@@ -558,14 +726,15 @@ impl Control {
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
         let client = authenticated_client(bus, &header).await.map_err(failed)?;
-        let mut state = self.data.lock().await;
+        let _operation = self.lifecycle.lock().await;
+        let state = self.data.lock().await;
         // The root-owned file can only be created by an authorization for this UID.
         if !boot_profile_path().try_exists().map_err(failed)?
             && state.active.is_none()
             && let Some(profile) = read_autostart(client.uid).map_err(failed)?
         {
-            state
-                .activate(bus, client.uid, profile)
+            drop(state);
+            self.activate(bus, client.uid, profile)
                 .await
                 .map_err(failed)?;
         }
@@ -579,7 +748,7 @@ impl Control {
         #[zbus(connection)] bus: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
         let mut state = self.data.lock().await;
         let path = boot_profile_path();
         if enabled {
@@ -614,7 +783,8 @@ impl Control {
                 "Sistem açılışı root gerektirir".into(),
             ));
         }
-        let mut state = self.data.lock().await;
+        let _operation = self.lifecycle.lock().await;
+        let state = self.data.lock().await;
         let path = boot_profile_path();
         if state.active.is_none() && path.try_exists().map_err(failed)? {
             process::ensure_root_file(&path).map_err(failed)?;
@@ -629,8 +799,8 @@ impl Control {
                 return Err(failed("Açılış profili dosyası çok büyük"));
             }
             let boot: BootProfile = serde_json::from_slice(&data).map_err(failed)?;
-            state
-                .activate(bus, boot.uid, boot.profile)
+            drop(state);
+            self.activate(bus, boot.uid, boot.profile)
                 .await
                 .map_err(failed)?;
         }
@@ -674,7 +844,7 @@ impl Control {
                 "Profil paketi boyutu geçersiz".into(),
             ));
         }
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
         let mut state = self.data.lock().await;
         let config = update_config().map_err(failed)?;
         let key = config.key().map_err(failed)?;
@@ -702,7 +872,7 @@ impl Control {
         #[zbus(connection)] bus: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        let client = authorized_client(bus, &header).await?;
+        let client = self.authorize(bus, &header).await?;
         let mut state = self.data.lock().await;
         let config = update_config().map_err(failed)?;
         let mut store = load_store(&config).map_err(failed)?;

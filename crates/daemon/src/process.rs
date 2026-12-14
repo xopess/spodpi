@@ -109,14 +109,31 @@ fn read_pins() -> Result<Pins> {
 }
 
 pub fn pinned_engine(kind: EngineKind) -> Result<PathBuf> {
-    let pins = read_pins().context("Motor sabitleme dosyası okunamadı")?;
-    let (name, pin) = match kind {
-        EngineKind::Zapret => ("nfqws", pins.nfqws),
-        EngineKind::ByeDpi => ("ciadpi", pins.ciadpi),
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+    type Cache = HashMap<&'static str, (Fingerprint, Fingerprint, Instant)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    let name = match kind {
+        EngineKind::Zapret => "nfqws",
+        EngineKind::ByeDpi => "ciadpi",
     };
-    let pin = pin.with_context(|| format!("{name} sürümü ve SHA-256 değeri yapılandırılmalı"))?;
     let path = Path::new("/usr/lib/spodpi/engines").join(name);
-    ensure_root_file(&path)?;
+    let manifest = Path::new(ETC).join("engines.toml");
+    let binary = fingerprint(&path)?;
+    let pins_key = fingerprint(&manifest)?;
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if cache.get(name).is_some_and(|(file, pins, time)| {
+        *file == binary && *pins == pins_key && time.elapsed() < Duration::from_secs(120)
+    }) {
+        return Ok(path);
+    }
+    let pins = read_pins().context("Motor sabitleme dosyası okunamadı")?;
+    let pin = match kind {
+        EngineKind::Zapret => pins.nfqws,
+        EngineKind::ByeDpi => pins.ciadpi,
+    }
+    .with_context(|| format!("{name} sürümü ve SHA-256 değeri yapılandırılmalı"))?;
     let expected: [u8; 32] = hex::decode(&pin.sha256)?
         .try_into()
         .map_err(|_| anyhow!("{name}: SHA-256 32 bayt olmalı"))?;
@@ -133,17 +150,40 @@ pub fn pinned_engine(kind: EngineKind) -> Result<PathBuf> {
     }
     let actual: [u8; 32] = sha256.finalize().into();
     ensure!(expected == actual, "{name}: SHA-256 uyuşmuyor");
+    ensure!(
+        binary == fingerprint(&path)? && pins_key == fingerprint(&manifest)?,
+        "Doğrulama sırasında motor dosyaları değişti"
+    );
+    cache.insert(name, (binary, pins_key, Instant::now()));
     Ok(path)
 }
 
+type Fingerprint = (u64, u64, u64, i64, i64, i64, i64);
+fn fingerprint(path: &Path) -> Result<Fingerprint> {
+    let m = root_metadata(path)?;
+    Ok((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
 pub fn ensure_root_file(path: &Path) -> Result<()> {
+    root_metadata(path).map(drop)
+}
+
+fn root_metadata(path: &Path) -> Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path).with_context(|| path.display().to_string())?;
     ensure!(
         metadata.is_file() && metadata.uid() == 0 && metadata.permissions().mode() & 0o022 == 0,
         "{} güvenli bir root dosyası olmalı",
         path.display()
     );
-    Ok(())
+    Ok(metadata)
 }
 
 pub fn service_account() -> Result<(u32, u32)> {
@@ -212,4 +252,88 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+pub async fn stop_child(child: &mut tokio::process::Child) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    if let Some(pid) = child.id() {
+        // The child remains ours until wait reaps it.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error.into());
+            }
+        }
+    }
+    match timeout(Duration::from_millis(1500), child.wait()).await {
+        Ok(result) => {
+            result?;
+        }
+        Err(_) => child.kill().await?,
+    }
+    Ok(())
+}
+
+// Continuously drain stderr while retaining at most its final 4 KiB.
+pub fn stderr_tail(child: &mut tokio::process::Child) -> tokio::task::JoinHandle<String> {
+    use tokio::io::AsyncReadExt;
+    let mut stderr = child.stderr.take().expect("piped child stderr");
+    tokio::spawn(async move {
+        let mut tail = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(count) = stderr.read(&mut buf).await {
+            if count == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..count]);
+            tail.drain(..tail.len().saturating_sub(4096));
+        }
+        String::from_utf8_lossy(&tail)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+pub async fn startup_error(
+    error: anyhow::Error,
+    tail: tokio::task::JoinHandle<String>,
+) -> anyhow::Error {
+    match timeout(Duration::from_millis(200), tail).await {
+        Ok(Ok(line)) if !line.is_empty() => anyhow!("{error:#}: {line}"),
+        _ => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    #[tokio::test]
+    async fn graceful_exit_and_kill_fallback_both_reap_child() {
+        use tokio::io::AsyncReadExt;
+        for (handler, expected) in [("exit 7", None), ("", Some(libc::SIGKILL))] {
+            let mut child = command("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("trap '{handler}' TERM; printf x; while read line; do :; done"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _input = child.stdin.take().unwrap();
+            child.stdout.take().unwrap().read_u8().await.unwrap();
+            stop_child(&mut child).await.unwrap();
+            let status = child.try_wait().unwrap().unwrap();
+            assert_eq!(status.signal(), expected);
+            if expected.is_none() {
+                assert_eq!(status.code(), Some(7));
+            }
+        }
+    }
 }

@@ -137,7 +137,7 @@ async fn install(scope: Scope, uid: u32) -> Result<()> {
                 "-m",
                 "multiport",
                 "--dports",
-                "80,443",
+                crate::engines::TCP_PORTS_NFQWS,
                 "-m",
                 "connbytes",
                 "--connbytes",
@@ -220,14 +220,22 @@ impl Engine for Isolated {
         let endpoint = SocketAddrV4::new(settings.proxy_address, namespace_port);
         let bridge = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = bridge.local_addr()?.port();
+        let mut proxy_command = command(&setpriv)?;
+        let mut nfqws_command = command(&nfqws)?;
         let list = write_hostlist(&config)?;
-        let mut nfqws = command(&nfqws)?
+        let mut nfqws = nfqws_command
             .args(nfqws_command_args(&config, Some(&list)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::piped())
+            .spawn()
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&list);
+            })
+            .context("nfqws başlatılamadı")?;
         let (uid, gid) = config.account;
-        let mut proxy = command(&setpriv)?
+        let nfqws_stderr = process::stderr_tail(&mut nfqws);
+        let proxy = proxy_command
             .args([
                 "--reuid",
                 &uid.to_string(),
@@ -245,7 +253,17 @@ impl Engine for Isolated {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut proxy = match proxy {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = stop(&mut nfqws).await;
+                let _ = fs::remove_file(list);
+                return Err(error.into());
+            }
+        };
+        let proxy_stderr = process::stderr_tail(&mut proxy);
         let result = async {
             timeout(Duration::from_secs(3), async {
                 loop {
@@ -269,6 +287,10 @@ impl Engine for Isolated {
         }
         .await;
         if let Err(error) = result {
+            let _ = stop(&mut nfqws).await;
+            let _ = stop(&mut proxy).await;
+            let error = process::startup_error(error, nfqws_stderr).await;
+            let error = process::startup_error(error, proxy_stderr).await;
             let _ = remove(config.scope, uid).await;
             let _ = fs::remove_file(list);
             return Err(error);
@@ -303,12 +325,7 @@ impl Engine for Isolated {
     }
 }
 
-async fn stop(child: &mut Child) -> Result<()> {
-    if child.try_wait()?.is_none() {
-        child.kill().await?;
-    }
-    Ok(())
-}
+use crate::process::stop_child as stop;
 
 async fn forward(listener: TcpListener, endpoint: SocketAddrV4) {
     let limit = std::sync::Arc::new(Semaphore::new(256));

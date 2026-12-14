@@ -68,6 +68,10 @@ impl DnsEnvironment {
 pub struct Status {
     pub active: bool,
     #[serde(default)]
+    pub active_dpi_method: Option<DpiMethod>,
+    #[serde(default)]
+    pub activating: bool,
+    #[serde(default)]
     pub traffic_mode: Option<TrafficMode>,
     pub proxy_port: Option<u16>,
     pub can_stop: bool,
@@ -82,14 +86,20 @@ pub struct Status {
     pub recommended_method: Option<DpiMethod>,
     pub dns_active: bool,
     #[serde(default)]
+    pub dns_only_active: bool,
+    #[serde(default)]
     pub dns_environment: DnsEnvironment,
     pub wireguard_active: bool,
+    #[serde(default)]
+    pub wireguard_imported: bool,
     #[serde(default)]
     pub openvpn_active: bool,
     #[serde(default)]
     pub openvpn_profile: Option<String>,
     #[serde(default)]
     pub openvpn_has_auth: bool,
+    #[serde(default)]
+    pub connected_server: Option<String>,
     pub last_error: Option<String>,
 }
 

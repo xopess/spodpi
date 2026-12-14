@@ -26,7 +26,7 @@ impl Score {
         self.successes > baseline.successes
             || (self.successes > 0
                 && self.successes == baseline.successes
-                && self.total_millis.saturating_add(50) < baseline.total_millis)
+                && baseline.total_millis.saturating_sub(self.total_millis) >= 150)
     }
 }
 
@@ -143,10 +143,9 @@ async fn measure(
                     }
                     Err(error) => {
                         progress.send_modify(|state| {
-                            state.measurements.push(format!(
-                                "{} · ölçüm başarısız · {error}",
-                                method.label()
-                            ))
+                            state
+                                .measurements
+                                .push(format!("{} · ölçüm başarısız · {error}", method.label()))
                         });
                         first_failure.get_or_insert(error);
                     }
@@ -247,7 +246,7 @@ mod tests {
     fn ranking_prefers_reachability_and_requires_observable_latency_improvement() {
         let baseline = Score {
             successes: 1,
-            total_millis: 100,
+            total_millis: 200,
         };
         assert!(
             Score {

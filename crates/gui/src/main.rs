@@ -2,6 +2,7 @@ mod backend;
 mod desktop;
 mod i18n;
 mod preferences;
+mod repair;
 mod tray;
 mod updates_ui;
 

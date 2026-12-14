@@ -83,8 +83,16 @@ impl UpdateConfig {
     }
 
     pub async fn check(&self, current: &Version, channel: Channel) -> Result<Option<Release>> {
-        let updates = client()?;
-        let releases = list(&updates, &self.repository).await?;
+        self.check_with_client(&client()?, current, channel).await
+    }
+
+    pub async fn check_with_client(
+        &self,
+        updates: &Client,
+        current: &Version,
+        channel: Channel,
+    ) -> Result<Option<Release>> {
+        let releases = list(updates, &self.repository).await?;
         Ok(releases
             .into_iter()
             .filter_map(|release| {
@@ -231,8 +239,12 @@ pub fn client() -> Result<Client> {
 }
 
 pub async fn latest_engine(repo: &str) -> Result<String> {
+    latest_engine_with_client(&client()?, repo).await
+}
+
+pub async fn latest_engine_with_client(client: &Client, repo: &str) -> Result<String> {
     validate_repo(repo)?;
-    let response = client()?
+    let response = client
         .get(format!(
             "https://api.github.com/repos/{repo}/releases/latest"
         ))

@@ -2,7 +2,7 @@ use crate::{
     backend::Backend,
     i18n::Strings,
     preferences::{self, App, Preferences, Theme},
-    tray, updates_ui,
+    repair, tray, updates_ui,
 };
 use adw::{
     glib,
@@ -85,6 +85,18 @@ pub struct Desktop {
     pub preferences: RefCell<Preferences>,
     catalog: RefCell<Catalog>,
     status: RefCell<Status>,
+    public_ip: RefCell<Option<String>>,
+    public_location: RefCell<Option<String>>,
+    ip_hovered: Cell<bool>,
+    ip_fetching: Cell<bool>,
+    last_conn_key: Cell<Option<(bool, bool, bool)>>,
+    thumb_pos: Rc<Cell<f64>>,
+    thumb_target: Cell<f64>,
+    thumb_anim_gen: Rc<Cell<u32>>,
+    mode_island_open: Cell<bool>,
+    mode_island_width: Rc<Cell<f64>>,
+    mode_island_collapsed_w: Cell<f64>,
+    mode_island_anim_gen: Rc<Cell<u32>>,
     ready: Cell<bool>,
     polling: Cell<bool>,
     acting: Cell<bool>,
@@ -95,10 +107,23 @@ pub struct Desktop {
     filling_methods: Cell<bool>,
     filling_vpn: Cell<bool>,
     toast: adw::ToastOverlay,
+    mode_island: gtk::Box,
+    mode_island_header: gtk::Button,
+    mode_island_label: gtk::Label,
+    mode_revealer: gtk::Revealer,
+    mode_panel: gtk::Box,
+    mode_dpi_btn: gtk::Button,
+    mode_dns_btn: gtk::Button,
+    mode_openvpn_btn: gtk::Button,
+    mode_wireguard_btn: gtk::Button,
     state_label: gtk::Label,
     status_detail: gtk::Label,
+    status_error: gtk::Label,
+    location_value: gtk::Label,
+    ip_button: gtk::Button,
     window_lifecycle: gtk::Label,
     toggle: gtk::Button,
+    toggle_thumb: gtk::Box,
     split_switch: gtk::Switch,
     split_notice: gtk::Label,
     split_apply: gtk::Button,
@@ -114,6 +139,9 @@ pub struct Desktop {
     find: gtk::Button,
     cancel: gtk::Button,
     progress: gtk::Label,
+    wireguard_status: gtk::Label,
+    wireguard_import: gtk::Button,
+    wireguard_remove: gtk::Button,
     wireguard_check: gtk::CheckButton,
     openvpn_check: gtk::CheckButton,
     openvpn_status: gtk::Label,
@@ -128,6 +156,9 @@ pub struct Desktop {
     autostart_save: gtk::Button,
     autostart_dirty: Cell<bool>,
     filling_autostart: Cell<bool>,
+    repair_button: gtk::Button,
+    repair_status: gtk::Label,
+    repairing: Cell<bool>,
     logs: gtk::Label,
 }
 
@@ -137,6 +168,7 @@ impl Desktop {
         mut preferences: Preferences,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Rc<Self> {
+        install_css();
         let strings = Strings::new();
         if preferences.profile.traffic_mode == TrafficMode::Legacy {
             preferences.profile.traffic_mode = TrafficMode::Split;
@@ -147,10 +179,20 @@ impl Desktop {
         let window = adw::ApplicationWindow::builder()
             .application(application)
             .title(strings.get("window"))
+            .icon_name(APP_ID)
             .default_width(960)
             .default_height(680)
             .build();
+        window.set_size_request(560, 580);
+        window.add_css_class("spodpi-window");
         let header = adw::HeaderBar::new();
+        header.add_css_class("spodpi-header");
+        let sidebar_toggle = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .active(true)
+            .tooltip_text("Menüyü gizle / göster")
+            .build();
+        header.pack_start(&sidebar_toggle);
         let title = adw::WindowTitle::new(&strings.get("window"), "");
         header.set_title_widget(Some(&title));
         let quit = gtk::Button::with_label(&strings.get("quit"));
@@ -168,29 +210,219 @@ impl Desktop {
             .stack(&stack)
             .width_request(210)
             .build();
+        sidebar.add_css_class("spodpi-sidebar");
+        let sidebar_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sidebar_wrap.append(&sidebar);
+        sidebar_wrap.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let sidebar_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideRight)
+            .transition_duration(220)
+            .reveal_child(true)
+            .child(&sidebar_wrap)
+            .build();
+        let revealer_ref = sidebar_revealer.clone();
+        sidebar_toggle.connect_toggled(move |button| {
+            revealer_ref.set_reveal_child(button.is_active());
+        });
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.set_vexpand(true);
-        body.append(&sidebar);
-        body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        body.append(&sidebar_revealer);
         body.append(&stack);
         toast.set_child(Some(&body));
         outer.append(&toast);
         window.set_content(Some(&outer));
 
-        let status_page = page(&stack, &strings, "status");
-        let state_label = label(&strings.get("starting"));
-        state_label.add_css_class("title-1");
-        let status_detail = label("");
-        status_detail.add_css_class("dim-label");
-        let toggle = button(&strings, "enable");
-        toggle.set_sensitive(false);
-        toggle.add_css_class("suggested-action");
-        status_page.append(&state_label);
-        status_page.append(&status_detail);
-        status_page.append(&toggle);
-        let window_lifecycle = label("");
-        window_lifecycle.add_css_class("dim-label");
-        status_page.append(&window_lifecycle);
+        let status_scroll_content = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        status_scroll_content.set_margin_top(24);
+        status_scroll_content.set_margin_bottom(20);
+        status_scroll_content.set_margin_start(28);
+        status_scroll_content.set_margin_end(28);
+        status_scroll_content.set_vexpand(true);
+        status_scroll_content.set_hexpand(true);
+
+        let top_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top_spacer.set_vexpand(true);
+        status_scroll_content.append(&top_spacer);
+
+        let hero = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        hero.set_halign(gtk::Align::Center);
+
+        if let Ok(pixbuf) = gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(
+            include_bytes!("../../../assets/spodpi-wordmark.png"),
+        )) {
+            let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+            let wordmark = gtk::Picture::for_paintable(&texture);
+            wordmark.set_can_shrink(true);
+            wordmark.set_size_request(156, 48);
+            wordmark.set_hexpand(false);
+            wordmark.set_vexpand(false);
+            wordmark.set_halign(gtk::Align::Center);
+            wordmark.set_valign(gtk::Align::Center);
+            hero.append(&wordmark);
+        } else {
+            let brand = gtk::Label::new(Some("Spodpi"));
+            brand.add_css_class("warp-brand");
+            brand.set_halign(gtk::Align::Center);
+            hero.append(&brand);
+        }
+
+        let mode_island = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        mode_island.set_halign(gtk::Align::Center);
+        mode_island.set_overflow(gtk::Overflow::Hidden);
+        mode_island.add_css_class("mode-island");
+
+        let mode_island_label = gtk::Label::new(Some("DPI Aşımı"));
+        mode_island_label.add_css_class("mode-island-title");
+        mode_island_label.set_halign(gtk::Align::Center);
+
+        let mode_island_header = gtk::Button::builder()
+            .child(&mode_island_label)
+            .hexpand(true)
+            .tooltip_text("Bağlantı modunu değiştir")
+            .build();
+        mode_island_header.add_css_class("flat");
+        mode_island_header.add_css_class("mode-island-header");
+        mode_island.append(&mode_island_header);
+
+        let mode_panel = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        mode_panel.add_css_class("mode-island-panel");
+        mode_panel.set_visible(false);
+        let mode_sep = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mode_sep.add_css_class("mode-island-sep");
+        mode_panel.append(&mode_sep);
+
+        let mode_dpi_btn = mode_menu_item("DPI Aşımı");
+        let mode_dns_btn = mode_menu_item("Sadece DNS");
+        let mode_openvpn_btn = mode_menu_item("OpenVPN");
+        let mode_wireguard_btn = mode_menu_item("WireGuard");
+        for btn in [
+            &mode_dpi_btn,
+            &mode_dns_btn,
+            &mode_openvpn_btn,
+            &mode_wireguard_btn,
+        ] {
+            mode_panel.append(btn);
+        }
+        mode_openvpn_btn.set_sensitive(false);
+        mode_wireguard_btn.set_sensitive(false);
+
+        let mode_panel_clip = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .propagate_natural_width(false)
+            .child(&mode_panel)
+            .build();
+        mode_panel_clip.add_css_class("mode-island-clip");
+
+        let mode_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(200)
+            .reveal_child(false)
+            .child(&mode_panel_clip)
+            .build();
+        mode_island.append(&mode_revealer);
+        hero.append(&mode_island);
+
+        let toggle_track = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        toggle_track.set_size_request(186, 44);
+        toggle_track.set_halign(gtk::Align::Center);
+        toggle_track.set_valign(gtk::Align::Center);
+        let toggle_thumb = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        toggle_thumb.add_css_class("warp-thumb");
+        toggle_thumb.set_halign(gtk::Align::Start);
+        toggle_thumb.set_valign(gtk::Align::Center);
+        toggle_track.append(&toggle_thumb);
+
+        let toggle = gtk::Button::builder()
+            .child(&toggle_track)
+            .halign(gtk::Align::Center)
+            .sensitive(false)
+            .tooltip_text(strings.get("enable"))
+            .build();
+        toggle.add_css_class("warp-switch");
+        toggle.set_margin_top(10);
+        toggle.set_margin_bottom(4);
+        hero.append(&toggle);
+
+        let state_label = gtk::Label::new(Some(&strings.get("starting")));
+        state_label.add_css_class("warp-state-title");
+        state_label.set_halign(gtk::Align::Center);
+        hero.append(&state_label);
+
+        let status_detail = gtk::Label::new(Some(""));
+        status_detail.add_css_class("warp-subtitle");
+        status_detail.set_halign(gtk::Align::Center);
+        status_detail.set_justify(gtk::Justification::Center);
+        status_detail.set_wrap(true);
+        status_detail.set_max_width_chars(46);
+        hero.append(&status_detail);
+
+        let status_error = gtk::Label::new(Some(""));
+        status_error.add_css_class("warp-error");
+        status_error.set_halign(gtk::Align::Center);
+        status_error.set_justify(gtk::Justification::Center);
+        status_error.set_wrap(true);
+        status_error.set_max_width_chars(48);
+        status_error.set_visible(false);
+        hero.append(&status_error);
+
+        status_scroll_content.append(&hero);
+
+        let bottom_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bottom_spacer.set_vexpand(true);
+        status_scroll_content.append(&bottom_spacer);
+
+        let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        bottom_bar.add_css_class("warp-bottom-bar");
+        bottom_bar.set_hexpand(true);
+
+        let ip_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        ip_col.set_halign(gtk::Align::Start);
+        ip_col.set_hexpand(true);
+        let ip_key = gtk::Label::new(Some("Bağlı IP"));
+        ip_key.add_css_class("warp-info-key");
+        ip_key.set_xalign(0.0);
+        let ip_button = gtk::Button::with_label("•••.•••.•••.•••");
+        ip_button.add_css_class("flat");
+        ip_button.add_css_class("warp-ip-pill");
+        ip_button.set_halign(gtk::Align::Start);
+        ip_button.set_tooltip_text(Some("Görmek için üzerine gelin · Kopyalamak için tıklayın"));
+        ip_col.append(&ip_key);
+        ip_col.append(&ip_button);
+        bottom_bar.append(&ip_col);
+
+        let loc_col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        loc_col.set_halign(gtk::Align::End);
+        let loc_key = gtk::Label::new(Some("Bağlı Konum"));
+        loc_key.add_css_class("warp-info-key");
+        loc_key.set_xalign(1.0);
+        let location_value = gtk::Label::new(Some("Konum alınıyor…"));
+        location_value.add_css_class("warp-info-val");
+        location_value.set_xalign(1.0);
+        location_value.set_halign(gtk::Align::End);
+        loc_col.append(&loc_key);
+        loc_col.append(&location_value);
+        bottom_bar.append(&loc_col);
+
+        status_scroll_content.append(&bottom_bar);
+
+        let window_lifecycle = gtk::Label::new(Some(""));
+        window_lifecycle.set_visible(false);
+
+        let status_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&status_scroll_content)
+            .build();
+        let glow_layer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        glow_layer.add_css_class("spodpi-glow-layer");
+        glow_layer.set_hexpand(true);
+        glow_layer.set_vexpand(true);
+        glow_layer.set_can_target(false);
+        let status_overlay = gtk::Overlay::new();
+        status_overlay.set_child(Some(&glow_layer));
+        status_overlay.add_overlay(&status_scroll);
+        stack.add_titled(&status_overlay, Some("status"), &strings.get("status"));
 
         let split = page(&stack, &strings, "split-tunnel");
         let split_switch = gtk::Switch::builder()
@@ -287,8 +519,19 @@ impl Desktop {
         strategy.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let wireguard_check = gtk::CheckButton::with_label(&strings.get("wireguard"));
         wireguard_check.set_active(preferences.profile.wireguard);
-        strategy.append(&wireguard_check);
-        strategy.append(&label(&strings.get("wireguard-detail")));
+        let wg_page = page(&stack, &strings, "wireguard-page");
+        wg_page.append(&wireguard_check);
+        wg_page.append(&label(&strings.get("wireguard-detail")));
+        wg_page.append(&label(&strings.get("wireguard-profile-help")));
+        let wireguard_status = label("");
+        wg_page.append(&wireguard_status);
+        let wg_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let wireguard_import = button(&strings, "wireguard-import");
+        let wireguard_remove = button(&strings, "wireguard-remove");
+        wireguard_remove.set_sensitive(false);
+        wg_actions.append(&wireguard_import);
+        wg_actions.append(&wireguard_remove);
+        wg_page.append(&wg_actions);
 
         let openvpn_page = page(&stack, &strings, "openvpn");
         let openvpn_check = gtk::CheckButton::with_label(&strings.get("openvpn-enable"));
@@ -387,7 +630,31 @@ impl Desktop {
         let autostart_save = button(&strings, "save-autostart");
         autostart_save.set_sensitive(false);
         settings.append(&autostart_save);
+
+        let repair_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        repair_sep.set_margin_top(12);
+        repair_sep.set_margin_bottom(6);
+        settings.append(&repair_sep);
+        let repair_heading = label(&strings.get("repair-section"));
+        repair_heading.add_css_class("heading");
+        settings.append(&repair_heading);
+        settings.append(&label(&strings.get("repair-detail")));
+        let repair_button = button(&strings, "repair-app");
+        settings.append(&repair_button);
+        let repair_status = label("");
+        repair_status.set_selectable(true);
+        repair_status.add_css_class("monospace");
+        repair_status.set_visible(false);
+        settings.append(&repair_status);
         set_theme(preferences.theme);
+        sync_window_theme(&window);
+        let style_manager = adw::StyleManager::default();
+        let win_weak = window.downgrade();
+        style_manager.connect_dark_notify(move |_| {
+            if let Some(window) = win_weak.upgrade() {
+                sync_window_theme(&window);
+            }
+        });
 
         let ui = Rc::new(Self {
             window,
@@ -397,6 +664,18 @@ impl Desktop {
             preferences: RefCell::new(preferences),
             catalog: RefCell::new(Catalog::built_in()),
             status: RefCell::new(Status::default()),
+            public_ip: RefCell::new(None),
+            public_location: RefCell::new(None),
+            ip_hovered: Cell::new(false),
+            ip_fetching: Cell::new(false),
+            last_conn_key: Cell::new(None),
+            thumb_pos: Rc::new(Cell::new(0.0)),
+            thumb_target: Cell::new(0.0),
+            thumb_anim_gen: Rc::new(Cell::new(0)),
+            mode_island_open: Cell::new(false),
+            mode_island_width: Rc::new(Cell::new(0.0)),
+            mode_island_collapsed_w: Cell::new(96.0),
+            mode_island_anim_gen: Rc::new(Cell::new(0)),
             ready: Cell::new(false),
             polling: Cell::new(false),
             acting: Cell::new(false),
@@ -407,10 +686,23 @@ impl Desktop {
             filling_methods: Cell::new(false),
             filling_vpn: Cell::new(false),
             toast,
+            mode_island: mode_island.clone(),
+            mode_island_header: mode_island_header.clone(),
+            mode_island_label,
+            mode_revealer,
+            mode_panel,
+            mode_dpi_btn: mode_dpi_btn.clone(),
+            mode_dns_btn: mode_dns_btn.clone(),
+            mode_openvpn_btn: mode_openvpn_btn.clone(),
+            mode_wireguard_btn: mode_wireguard_btn.clone(),
             state_label,
             status_detail,
+            status_error,
+            location_value,
+            ip_button,
             window_lifecycle,
             toggle,
+            toggle_thumb,
             split_switch,
             split_notice,
             split_apply,
@@ -426,6 +718,9 @@ impl Desktop {
             find,
             cancel,
             progress,
+            wireguard_status,
+            wireguard_import,
+            wireguard_remove,
             wireguard_check,
             openvpn_check,
             openvpn_status,
@@ -440,6 +735,9 @@ impl Desktop {
             autostart_save,
             autostart_dirty: Cell::new(false),
             filling_autostart: Cell::new(false),
+            repair_button,
+            repair_status,
+            repairing: Cell::new(false),
             logs,
         });
         ui.draw_catalog();
@@ -448,9 +746,83 @@ impl Desktop {
         ui.render_split(&Status::default());
 
         let weak = Rc::downgrade(&ui);
+        mode_island_header.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_mode_island_open(!ui.mode_island_open.get());
+            }
+        });
+        let outside_click = gtk::GestureClick::new();
+        let weak = Rc::downgrade(&ui);
+        let content_ref = status_scroll_content.clone();
+        let island_ref = mode_island.clone();
+        outside_click.connect_pressed(move |_, _, x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.mode_island_open.get() {
+                return;
+            }
+            let inside = content_ref
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|w| w == island_ref || w.is_ancestor(&island_ref));
+            if !inside {
+                ui.set_mode_island_open(false);
+            }
+        });
+        status_scroll_content.add_controller(outside_click);
+        let weak = Rc::downgrade(&ui);
+        mode_dpi_btn.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.select_quick_mode(QuickMode::Dpi);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        mode_dns_btn.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.select_quick_mode(QuickMode::DnsOnly);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        mode_openvpn_btn.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.select_quick_mode(QuickMode::OpenVpn);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        mode_wireguard_btn.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.select_quick_mode(QuickMode::WireGuard);
+            }
+        });
+        ui.render_mode_badge(&Status::default());
+
+        let weak = Rc::downgrade(&ui);
         ui.toggle.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.toggle();
+            }
+        });
+        let ip_motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(&ui);
+        ip_motion.connect_enter(move |_, _, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.ip_hovered.set(true);
+                ui.render_ip();
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ip_motion.connect_leave(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.ip_hovered.set(false);
+                ui.render_ip();
+            }
+        });
+        ui.ip_button.add_controller(ip_motion);
+        let weak = Rc::downgrade(&ui);
+        ui.ip_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade()
+                && let Some(ip) = ui.public_ip.borrow().clone()
+            {
+                ui.window.clipboard().set_text(&ip);
+                ui.notify("IP adresi kopyalandı");
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -670,6 +1042,38 @@ impl Desktop {
         });
 
         let weak = Rc::downgrade(&ui);
+        ui.wireguard_import.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let chooser = gtk::FileChooserNative::new(
+                Some(&ui.strings.get("wireguard-import")),
+                Some(&ui.window),
+                gtk::FileChooserAction::Open,
+                None,
+                None,
+            );
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("WireGuard (*.conf)"));
+            filter.add_pattern("*.conf");
+            chooser.add_filter(&filter);
+            let weak = Rc::downgrade(&ui);
+            chooser.connect_response(move |dialog, response| {
+                if response == gtk::ResponseType::Accept
+                    && let Some(ui) = weak.upgrade()
+                    && let Some(path) = dialog.file().and_then(|f| f.path())
+                {
+                    ui.save_vpn(path, None);
+                }
+                dialog.destroy();
+            });
+            chooser.show();
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.wireguard_remove.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.action(UiAction::RemoveWireguard);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
         let path_entry = ovpn_path.clone();
         ovpn_browse.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
@@ -710,15 +1114,6 @@ impl Desktop {
                 return;
             }
             let path = Path::new(&raw_path);
-            let contents = match std::fs::read_to_string(path)
-                .with_context(|| format!("{} okunamadı", path.display()))
-            {
-                Ok(data) => data,
-                Err(error) => {
-                    ui.notify(&error.to_string());
-                    return;
-                }
-            };
             let name = path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -726,12 +1121,12 @@ impl Desktop {
                 .to_owned();
             let request = OpenvpnConfigRequest {
                 name,
-                config: contents,
+                config: String::new(),
                 username: user_entry.text().trim().to_owned(),
                 password: pass_entry.text().to_string(),
             };
             pass_entry.set_text("");
-            ui.save_openvpn(request);
+            ui.save_vpn(raw_path.into(), Some(request));
         });
 
         let weak = Rc::downgrade(&ui);
@@ -805,6 +1200,12 @@ impl Desktop {
                 ui.action(UiAction::Auto(ui.autostart.is_active()));
             }
         });
+        let weak = Rc::downgrade(&ui);
+        ui.repair_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.run_repair();
+            }
+        });
         updates_ui::mount(&ui, &update);
         ui
     }
@@ -817,11 +1218,26 @@ impl Desktop {
             ui.action(UiAction::StartSaved);
         }
         let weak = Rc::downgrade(ui);
+        ui.window.connect_visible_notify(move |window| {
+            if window.is_visible()
+                && let Some(ui) = weak.upgrade()
+            {
+                ui.poll();
+            }
+        });
+        let weak = Rc::downgrade(ui);
+        let mut last = std::time::Instant::now();
         glib::timeout_add_local(Duration::from_secs(1), move || {
             let Some(ui) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            ui.poll();
+            if ui.window.is_visible()
+                || ui.status.borrow().testing
+                || last.elapsed() >= Duration::from_secs(5)
+            {
+                ui.poll();
+                last = std::time::Instant::now();
+            }
             glib::ControlFlow::Continue
         });
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -876,6 +1292,42 @@ impl Desktop {
         });
     }
 
+    fn run_repair(self: &Rc<Self>) {
+        if self.repairing.replace(true) {
+            return;
+        }
+        self.repair_button.set_sensitive(false);
+        self.repair_status
+            .set_label(&self.strings.get("repair-running"));
+        self.repair_status.set_visible(true);
+        let backend = self.backend.clone();
+        self.work(
+            async move { repair::diagnose_and_repair(backend).await },
+            |ui, result| {
+                ui.repairing.set(false);
+                ui.repair_button.set_sensitive(true);
+                match result {
+                    Ok(report) => {
+                        ui.repair_status.set_label(&report.format_details());
+                        ui.repair_status.set_visible(true);
+                        ui.notify(&report.summary);
+                        if report.healthy {
+                            ui.poll();
+                            ui.refresh_catalog();
+                            ui.refresh_logs();
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        ui.repair_status.set_label(&message);
+                        ui.repair_status.set_visible(true);
+                        ui.notify(&message);
+                    }
+                }
+            },
+        );
+    }
+
     fn poll(self: &Rc<Self>) {
         if self.polling.replace(true) {
             return;
@@ -883,7 +1335,7 @@ impl Desktop {
         let backend = self.backend.clone();
         self.work(
             async move {
-                let json: String = backend.proxy().await?.call("Status", &()).await?;
+                let json: String = backend.call("Status", &()).await?;
                 Ok(serde_json::from_str::<Status>(&json)?)
             },
             |ui, result| {
@@ -902,16 +1354,30 @@ impl Desktop {
                             }
                         }
                         ui.render_status(status);
+                        ui.maybe_refresh_ip();
                     }
                     Err(error) => {
+                        ui.mode_island_label.set_label("Çevrimdışı");
+                        ui.mode_island_header.set_sensitive(false);
+                        ui.mode_island.remove_css_class("mode-island-active");
+                        ui.set_mode_island_open(false);
                         ui.state_label.set_label(&ui.strings.get("offline"));
-                        ui.status_detail.set_label(&error.to_string());
+                        ui.state_label.remove_css_class("warp-state-on");
+                        ui.status_detail.set_label("");
+                        ui.status_error.set_label(&error.to_string());
+                        ui.status_error.set_visible(true);
+                        ui.location_value.set_label("—");
+                        ui.toggle.remove_css_class("warp-switch-on");
+                        ui.toggle.remove_css_class("warp-switch-busy");
+                        ui.animate_thumb(0.0);
                         ui.toggle.set_sensitive(false);
                         ui.find.set_sensitive(false);
                         ui.cancel.set_sensitive(false);
                         ui.restore.set_sensitive(false);
                         ui.strategy_apply.set_visible(false);
                         ui.dns_apply.set_visible(false);
+                        ui.wireguard_import.set_sensitive(false);
+                        ui.wireguard_remove.set_sensitive(false);
                         ui.openvpn_save.set_sensitive(false);
                         ui.openvpn_remove.set_sensitive(false);
                         ui.autostart.set_sensitive(false);
@@ -957,43 +1423,120 @@ impl Desktop {
             DnsEnvironment::PlainResolvConf => "dns-plain-resolv-conf",
         };
         self.dns_notice.set_label(&self.strings.get(dns_key));
-        let text = if status.active { "on" } else { "off" };
-        self.state_label.set_label(&self.strings.get(text));
+        let vpn_active = status.openvpn_active || status.wireguard_active;
+        let has_openvpn = status.openvpn_profile.is_some();
+        let has_wireguard = status.wireguard_imported;
+        self.mode_openvpn_btn.set_sensitive(has_openvpn);
+        self.mode_openvpn_btn.set_tooltip_text(Some(if has_openvpn {
+            "OpenVPN profilini kullan"
+        } else {
+            "Önce OpenVPN sekmesinden bir .ovpn profili kaydedin"
+        }));
+        self.mode_wireguard_btn.set_sensitive(has_wireguard);
+        self.mode_wireguard_btn
+            .set_tooltip_text(Some(if has_wireguard {
+                "WireGuard profilini kullan"
+            } else {
+                "Önce Strateji sekmesinden bir WireGuard .conf profili içe aktarın"
+            }));
+        let can_switch_mode = !status.activating && !self.acting.get() && !status.testing;
+        self.mode_island_header.set_sensitive(can_switch_mode);
+        if !can_switch_mode {
+            self.set_mode_island_open(false);
+        }
+
+        if status.activating {
+            self.state_label.set_label("Bağlanıyor…");
+            self.state_label.remove_css_class("warp-state-on");
+            self.toggle.remove_css_class("warp-switch-on");
+            self.toggle.add_css_class("warp-switch-busy");
+            self.animate_thumb(71.0);
+        } else if status.active {
+            self.state_label.set_label("Bağlı");
+            self.state_label.add_css_class("warp-state-on");
+            self.toggle.remove_css_class("warp-switch-busy");
+            self.toggle.add_css_class("warp-switch-on");
+            self.animate_thumb(142.0);
+        } else {
+            self.state_label.set_label("Bağlı değil");
+            self.state_label.remove_css_class("warp-state-on");
+            self.toggle.remove_css_class("warp-switch-on");
+            self.toggle.remove_css_class("warp-switch-busy");
+            self.animate_thumb(0.0);
+        }
+        self.render_mode_badge(&status);
+
         let mut details = Vec::new();
         if status.active {
-            match status.traffic_mode {
-                Some(TrafficMode::Split) => details.push(self.strings.get("split-active")),
-                Some(TrafficMode::System) => details.push(self.strings.get("system-active")),
-                _ => (),
-            }
-            if let Some(method) = self.preferences.borrow().profile.dpi_method {
-                details.push(format!("DPI yöntemi · {}", method.label()));
-            }
-        }
-        if let Some(port) = status.proxy_port {
-            details.push(format!("SOCKS5 · 127.0.0.1:{port}"));
-        }
-        if status.dns_active {
-            details.push(if status.traffic_mode == Some(TrafficMode::System) {
-                "Şifreli DNS etkin · Sistem geneli".to_owned()
+            if status.openvpn_active {
+                details.push(if status.traffic_mode == Some(TrafficMode::System) {
+                    "İnternet bağlantınız OpenVPN ile korunuyor".to_owned()
+                } else {
+                    "Seçili alanlar OpenVPN ile yönlendiriliyor".to_owned()
+                });
+            } else if status.wireguard_active {
+                details.push(if status.traffic_mode == Some(TrafficMode::System) {
+                    "İnternet bağlantınız WireGuard ile korunuyor".to_owned()
+                } else {
+                    "Seçili alanlar WireGuard ile yönlendiriliyor".to_owned()
+                });
+            } else if status.dns_only_active {
+                details.push(if status.traffic_mode == Some(TrafficMode::System) {
+                    "Sadece şifreli DNS · Sistem geneli".to_owned()
+                } else {
+                    "Sadece şifreli DNS · Seçili alanlar".to_owned()
+                });
             } else {
-                "Şifreli DNS etkin · Seçili alanlar".to_owned()
-            });
-        }
-        if status.wireguard_active {
-            details.push("WireGuard etkin".to_owned());
-        }
-        if status.openvpn_active {
-            details.push("OpenVPN etkin".to_owned());
-        }
-        if status.active && !status.can_stop {
-            details.push(self.strings.get("other-session"));
-        }
-        if let Some(error) = &status.last_error {
-            details.push(error.clone());
+                match status.traffic_mode {
+                    Some(TrafficMode::Split) => details.push(self.strings.get("split-active")),
+                    Some(TrafficMode::System) => details.push(self.strings.get("system-active")),
+                    _ => (),
+                }
+                if let Some(method) = status.active_dpi_method {
+                    details.push(format!("DPI · {}", method.label()));
+                }
+            }
+            if !vpn_active
+                && !status.dns_only_active
+                && let Some(port) = status.proxy_port
+            {
+                details.push(format!("SOCKS5 · 127.0.0.1:{port}"));
+            }
+            if status.dns_active && !status.dns_only_active {
+                details.push(if status.traffic_mode == Some(TrafficMode::System) {
+                    "Şifreli DNS · Sistem geneli".to_owned()
+                } else {
+                    "Şifreli DNS · Seçili alanlar".to_owned()
+                });
+            }
+            if !status.can_stop {
+                details.push(self.strings.get("other-session"));
+            }
+        } else if !status.activating {
+            details.push("Bağlantıyı başlatmak için anahtara dokunun".to_owned());
         }
         self.status_detail.set_label(&details.join("\n"));
 
+        if let Some(error) = &status.last_error {
+            self.status_error.set_label(error);
+            self.status_error.set_visible(true);
+        } else {
+            self.status_error.set_visible(false);
+        }
+
+        self.render_location();
+
+        self.wireguard_status
+            .set_label(&self.strings.get(if status.wireguard_imported {
+                "wireguard-saved"
+            } else {
+                "wireguard-no-import"
+            }));
+        self.wireguard_import
+            .set_sensitive(!status.wireguard_active && !self.acting.get());
+        self.wireguard_remove.set_sensitive(
+            status.wireguard_imported && !status.wireguard_active && !self.acting.get(),
+        );
         match &status.openvpn_profile {
             Some(name) => {
                 let auth_note = if status.openvpn_has_auth {
@@ -1009,25 +1552,28 @@ impl Desktop {
                 self.openvpn_status
                     .set_label(&format!("Kayıtlı profil: {name}{auth_note}{active_note}"));
             }
-            None => self.openvpn_status.set_label(&self.strings.get("openvpn-none")),
+            None => self
+                .openvpn_status
+                .set_label(&self.strings.get("openvpn-none")),
         }
         self.openvpn_save.set_sensitive(!self.acting.get());
         self.openvpn_remove.set_sensitive(
             status.openvpn_profile.is_some() && !status.openvpn_active && !self.acting.get(),
         );
 
-        let can_reapply =
-            status.active && status.can_stop && !status.testing && !self.acting.get();
-        self.strategy_apply.set_visible(status.active && status.can_stop);
+        let can_reapply = status.active && status.can_stop && !status.testing && !self.acting.get();
+        self.strategy_apply
+            .set_visible(status.active && status.can_stop);
         self.strategy_apply.set_sensitive(can_reapply);
         self.dns_apply.set_visible(status.active && status.can_stop);
         self.dns_apply.set_sensitive(can_reapply);
 
-        self.toggle.set_label(
-            &self
-                .strings
-                .get(if status.active { "disable" } else { "enable" }),
-        );
+        self.toggle
+            .set_tooltip_text(Some(&self.strings.get(if status.active {
+                "disable"
+            } else {
+                "enable"
+            })));
         self.toggle.set_sensitive(
             !self.acting.get()
                 && (if status.active {
@@ -1164,27 +1710,60 @@ impl Desktop {
         }
     }
 
-    fn save_openvpn(self: &Rc<Self>, request: OpenvpnConfigRequest) {
+    fn save_vpn(self: &Rc<Self>, path: std::path::PathBuf, request: Option<OpenvpnConfigRequest>) {
         if self.acting.replace(true) {
             return;
         }
+        let saved_message = if request.is_some() {
+            "openvpn-saved"
+        } else {
+            "wireguard-saved"
+        };
+        self.wireguard_import.set_sensitive(false);
+        self.wireguard_remove.set_sensitive(false);
         self.openvpn_save.set_sensitive(false);
         self.openvpn_remove.set_sensitive(false);
         let backend = self.backend.clone();
         self.work(
             async move {
-                let payload = serde_json::to_string(&request)?;
-                backend
-                    .proxy()
-                    .await?
-                    .call::<_, _, ()>("SaveOpenvpnConfig", &(payload,))
-                    .await?;
+                use tokio::io::AsyncReadExt;
+                let file = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                    .await
+                    .with_context(|| format!("{} okunamadı", path.display()))?;
+                let metadata = file.metadata().await?;
+                let limit = if request.is_some() {
+                    256 * 1024
+                } else {
+                    64 * 1024
+                };
+                ensure!(
+                    metadata.is_file() && metadata.len() <= limit,
+                    "En fazla {} KiB boyutunda bir VPN dosyası seçin",
+                    limit / 1024
+                );
+                let mut config = String::new();
+                file.take(limit + 1).read_to_string(&mut config).await?;
+                ensure!(config.len() <= limit as usize, "VPN dosyası çok büyük");
+                if let Some(mut request) = request {
+                    request.config = config;
+                    let payload = serde_json::to_string(&request)?;
+                    backend
+                        .call::<_, ()>("SaveOpenvpnConfig", &(payload,))
+                        .await?;
+                } else {
+                    backend
+                        .call::<_, ()>("SaveWireguardConfig", &(config,))
+                        .await?;
+                }
                 Ok(())
             },
-            |ui, result| {
+            move |ui, result| {
                 ui.acting.set(false);
                 match result {
-                    Ok(()) => ui.notify(&ui.strings.get("openvpn-saved")),
+                    Ok(()) => ui.notify(&ui.strings.get(saved_message)),
                     Err(error) => ui.notify(&error.to_string()),
                 }
                 ui.poll();
@@ -1209,23 +1788,26 @@ impl Desktop {
             .any(|app| app.selected);
         self.work(
             async move {
-                let proxy = backend.proxy().await?;
+                let proxy = backend;
                 let json = serde_json::to_string(&profile)?;
                 match action {
                     UiAction::Start | UiAction::ChangeTrafficMode(_) => {
-                        proxy.call::<_, _, ()>("Start", &(json,)).await?;
+                        proxy.call::<_, ()>("Start", &(json,)).await?;
                     }
-                    UiAction::Stop => proxy.call::<_, _, ()>("Stop", &()).await?,
-                    UiAction::StartSaved => proxy.call::<_, _, ()>("StartSaved", &()).await?,
-                    UiAction::Find => proxy.call::<_, _, ()>("FindStrategy", &(json,)).await?,
-                    UiAction::Cancel => proxy.call::<_, _, ()>("CancelStrategy", &()).await?,
-                    UiAction::RestoreDns => proxy.call::<_, _, ()>("RestoreDns", &()).await?,
+                    UiAction::Stop => proxy.call::<_, ()>("Stop", &()).await?,
+                    UiAction::StartSaved => proxy.call::<_, ()>("StartSaved", &()).await?,
+                    UiAction::Find => proxy.call::<_, ()>("FindStrategy", &(json,)).await?,
+                    UiAction::Cancel => proxy.call::<_, ()>("CancelStrategy", &()).await?,
+                    UiAction::RestoreDns => proxy.call::<_, ()>("RestoreDns", &()).await?,
+                    UiAction::RemoveWireguard => {
+                        proxy.call::<_, ()>("RemoveWireguardConfig", &()).await?
+                    }
                     UiAction::RemoveOpenvpn => {
-                        proxy.call::<_, _, ()>("RemoveOpenvpnConfig", &()).await?;
+                        proxy.call::<_, ()>("RemoveOpenvpnConfig", &()).await?;
                     }
                     UiAction::Auto(enabled) => {
                         proxy
-                            .call::<_, _, ()>("SetBootProfile", &(enabled, json))
+                            .call::<_, ()>("SetBootProfile", &(enabled, json))
                             .await?;
                     }
                 }
@@ -1263,7 +1845,7 @@ impl Desktop {
         let backend = self.backend.clone();
         self.work(
             async move {
-                let json: String = backend.proxy().await?.call("Catalog", &()).await?;
+                let json: String = backend.call("Catalog", &()).await?;
                 Ok(serde_json::from_str::<Catalog>(&json)?)
             },
             |ui, result| {
@@ -1279,7 +1861,7 @@ impl Desktop {
         let backend = self.backend.clone();
         self.work(
             async move {
-                let json: String = backend.proxy().await?.call("Logs", &()).await?;
+                let json: String = backend.call("Logs", &()).await?;
                 Ok(serde_json::from_str::<Vec<spodpi_core::ipc::LogEntry>>(
                     &json,
                 )?)
@@ -1437,6 +2019,279 @@ impl Desktop {
             self.notify(&error.to_string());
         }
     }
+
+    fn render_mode_badge(&self, status: &Status) {
+        let active_mode = if status.active {
+            if status.openvpn_active {
+                QuickMode::OpenVpn
+            } else if status.wireguard_active {
+                QuickMode::WireGuard
+            } else if status.dns_only_active {
+                QuickMode::DnsOnly
+            } else {
+                QuickMode::Dpi
+            }
+        } else {
+            let prefs = self.preferences.borrow();
+            if prefs.profile.openvpn {
+                QuickMode::OpenVpn
+            } else if prefs.profile.wireguard {
+                QuickMode::WireGuard
+            } else if prefs.profile.dns_only {
+                QuickMode::DnsOnly
+            } else {
+                QuickMode::Dpi
+            }
+        };
+        for (mode, btn) in [
+            (QuickMode::Dpi, &self.mode_dpi_btn),
+            (QuickMode::DnsOnly, &self.mode_dns_btn),
+            (QuickMode::OpenVpn, &self.mode_openvpn_btn),
+            (QuickMode::WireGuard, &self.mode_wireguard_btn),
+        ] {
+            if mode == active_mode {
+                btn.add_css_class("mode-island-item-active");
+            } else {
+                btn.remove_css_class("mode-island-item-active");
+            }
+        }
+        if status.activating {
+            self.mode_island_label.set_label("Bağlanıyor…");
+            self.mode_island.remove_css_class("mode-island-active");
+            return;
+        }
+        let label = match active_mode {
+            QuickMode::OpenVpn => "OpenVPN",
+            QuickMode::WireGuard => "WireGuard",
+            QuickMode::DnsOnly => "Sadece DNS",
+            QuickMode::Dpi => "DPI Aşımı",
+        };
+        self.mode_island_label.set_label(label);
+        if status.active {
+            self.mode_island.add_css_class("mode-island-active");
+        } else {
+            self.mode_island.remove_css_class("mode-island-active");
+        }
+    }
+
+    fn set_mode_island_open(&self, open: bool) {
+        if self.mode_island_open.get() == open {
+            return;
+        }
+        self.mode_island_open.set(open);
+        let generation = self.mode_island_anim_gen.get().wrapping_add(1);
+        self.mode_island_anim_gen.set(generation);
+        let expanded_w = 164.0;
+        let collapsed_w = if open {
+            let natural = self.mode_island.width().max(88) as f64;
+            let w = if self.mode_island_width.get() > 0.0 {
+                self.mode_island_collapsed_w.get()
+            } else {
+                natural
+            };
+            self.mode_island_collapsed_w.set(w);
+            w
+        } else {
+            self.mode_island_collapsed_w.get().max(88.0)
+        };
+        let start_w = if self.mode_island_width.get() > 0.0 {
+            self.mode_island_width.get()
+        } else if open {
+            collapsed_w
+        } else {
+            expanded_w
+        };
+        let target_w = if open { expanded_w } else { collapsed_w };
+        if open {
+            self.mode_island.set_width_request(start_w.round() as i32);
+            self.mode_panel.set_visible(true);
+            self.mode_island.add_css_class("mode-island-open");
+            self.mode_revealer.set_reveal_child(true);
+        } else {
+            self.mode_island.remove_css_class("mode-island-open");
+            self.mode_revealer.set_reveal_child(false);
+        }
+        let started = std::time::Instant::now();
+        let duration = Duration::from_millis(200);
+        let island = self.mode_island.clone();
+        let panel = self.mode_panel.clone();
+        let width_cell = self.mode_island_width.clone();
+        let gen_cell = self.mode_island_anim_gen.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if gen_cell.get() != generation {
+                return glib::ControlFlow::Break;
+            }
+            let t = (started.elapsed().as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let w = start_w + (target_w - start_w) * eased;
+            width_cell.set(w);
+            island.set_width_request(w.round() as i32);
+            if t >= 1.0 {
+                if open {
+                    island.set_width_request(expanded_w as i32);
+                    width_cell.set(expanded_w);
+                } else {
+                    panel.set_visible(false);
+                    island.set_width_request(-1);
+                    width_cell.set(0.0);
+                }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn select_quick_mode(self: &Rc<Self>, mode: QuickMode) {
+        self.set_mode_island_open(false);
+        {
+            let mut prefs = self.preferences.borrow_mut();
+            match mode {
+                QuickMode::Dpi => {
+                    prefs.profile.openvpn = false;
+                    prefs.profile.wireguard = false;
+                    prefs.profile.dns_only = false;
+                }
+                QuickMode::DnsOnly => {
+                    prefs.profile.openvpn = false;
+                    prefs.profile.wireguard = false;
+                    prefs.profile.dns_only = true;
+                    if prefs.profile.dns == DnsMode::Off {
+                        prefs.profile.dns = DnsMode::Dot;
+                    }
+                }
+                QuickMode::OpenVpn => {
+                    prefs.profile.openvpn = true;
+                    prefs.profile.wireguard = false;
+                    prefs.profile.dns_only = false;
+                }
+                QuickMode::WireGuard => {
+                    prefs.profile.openvpn = false;
+                    prefs.profile.wireguard = true;
+                    prefs.profile.dns_only = false;
+                }
+            }
+        }
+        let (wg, ovpn, dns_idx) = {
+            let prefs = self.preferences.borrow();
+            (
+                prefs.profile.wireguard,
+                prefs.profile.openvpn,
+                prefs.profile.dns as u32,
+            )
+        };
+        self.filling_vpn.set(true);
+        self.wireguard_check.set_active(wg);
+        self.openvpn_check.set_active(ovpn);
+        self.filling_vpn.set(false);
+        self.dns_choice.set_selected(dns_idx);
+        self.update_dns_warning();
+        self.save();
+        let active = self.status.borrow().active;
+        self.render_mode_badge(&self.status.borrow());
+        if active {
+            self.action(UiAction::Start);
+        }
+    }
+
+    fn animate_thumb(&self, target: f64) {
+        if (self.thumb_target.get() - target).abs() < 0.5 {
+            return;
+        }
+        self.thumb_target.set(target);
+        let generation = self.thumb_anim_gen.get().wrapping_add(1);
+        self.thumb_anim_gen.set(generation);
+        let start = self.thumb_pos.get();
+        let started = std::time::Instant::now();
+        let duration = Duration::from_millis(240);
+        let thumb = self.toggle_thumb.clone();
+        let pos_cell = self.thumb_pos.clone();
+        let gen_cell = self.thumb_anim_gen.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if gen_cell.get() != generation {
+                return glib::ControlFlow::Break;
+            }
+            let elapsed = started.elapsed().as_secs_f64() / duration.as_secs_f64();
+            let t = elapsed.clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let pos = start + (target - start) * eased;
+            pos_cell.set(pos);
+            thumb.set_margin_start(pos.round() as i32);
+            if t >= 1.0 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn render_ip(&self) {
+        let label = match (self.ip_hovered.get(), self.public_ip.borrow().as_deref()) {
+            (true, Some(ip)) => ip.to_owned(),
+            (true, None) => "Alınıyor…".to_owned(),
+            (false, _) => "•••.•••.•••.•••".to_owned(),
+        };
+        self.ip_button.set_label(&label);
+    }
+
+    fn render_location(&self) {
+        let text = match self.public_location.borrow().as_deref() {
+            Some(location) => location.to_owned(),
+            None if self.ip_fetching.get() => "Konum alınıyor…".to_owned(),
+            None => "Bilinmiyor".to_owned(),
+        };
+        self.location_value.set_label(&text);
+        self.location_value.set_tooltip_text(Some(&text));
+    }
+
+    fn maybe_refresh_ip(self: &Rc<Self>) {
+        let status = self.status.borrow();
+        if status.activating {
+            return;
+        }
+        let key = (
+            status.active,
+            status.openvpn_active,
+            status.wireguard_active,
+        );
+        drop(status);
+        if self.last_conn_key.get() == Some(key) {
+            return;
+        }
+        self.last_conn_key.set(Some(key));
+        self.refresh_ip();
+    }
+
+    fn refresh_ip(self: &Rc<Self>) {
+        if self.ip_fetching.replace(true) {
+            return;
+        }
+        self.public_ip.replace(None);
+        self.public_location.replace(None);
+        self.render_ip();
+        self.render_location();
+        self.work(
+            async move {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                fetch_public_geo().await
+            },
+            |ui, result| {
+                ui.ip_fetching.set(false);
+                match result {
+                    Ok((ip, location)) => {
+                        ui.public_ip.replace(Some(ip));
+                        ui.public_location.replace(location);
+                    }
+                    Err(_) => {
+                        ui.public_ip.replace(None);
+                        ui.public_location.replace(None);
+                    }
+                }
+                ui.render_ip();
+                ui.render_location();
+            },
+        );
+    }
 }
 
 impl Drop for Desktop {
@@ -1447,17 +2302,325 @@ impl Drop for Desktop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickMode {
+    Dpi,
+    DnsOnly,
+    OpenVpn,
+    WireGuard,
+}
+
 #[derive(Clone, Copy)]
 enum UiAction {
     Start,
     ChangeTrafficMode(TrafficMode),
     Stop,
     RestoreDns,
+    RemoveWireguard,
     RemoveOpenvpn,
     Find,
     Cancel,
     Auto(bool),
     StartSaved,
+}
+
+#[derive(serde::Deserialize)]
+struct IpWhoIs {
+    ip: String,
+    country: Option<String>,
+    country_code: Option<String>,
+    city: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct IpApiCo {
+    ip: String,
+    country_name: Option<String>,
+    country_code: Option<String>,
+    city: Option<String>,
+}
+
+fn country_flag(code: &str) -> Option<String> {
+    let bytes = code.as_bytes();
+    if bytes.len() == 2 && bytes.iter().all(u8::is_ascii_alphabetic) {
+        let a = char::from_u32(0x1F1E6 + u32::from(bytes[0].to_ascii_uppercase() - b'A'))?;
+        let b = char::from_u32(0x1F1E6 + u32::from(bytes[1].to_ascii_uppercase() - b'A'))?;
+        return Some(format!("{a}{b}"));
+    }
+    None
+}
+
+fn format_location(
+    code: Option<&str>,
+    country: Option<&str>,
+    city: Option<&str>,
+) -> Option<String> {
+    let country = country.map(str::trim).filter(|value| !value.is_empty())?;
+    let city = city.map(str::trim).filter(|value| !value.is_empty());
+    let flag = code.and_then(country_flag);
+    let place = match city {
+        Some(city) if !city.eq_ignore_ascii_case(country) => format!("{country}, {city}"),
+        _ => country.to_owned(),
+    };
+    Some(match flag {
+        Some(flag) => format!("{flag} {place}"),
+        None => place,
+    })
+}
+
+async fn fetch_public_geo() -> Result<(String, Option<String>)> {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(3))
+        .user_agent("Spodpi")
+        .build()?;
+    if let Ok(response) = client.get("https://ipwho.is/").send().await
+        && response.status().is_success()
+        && let Ok(info) = response.json::<IpWhoIs>().await
+        && info.ip.trim().parse::<std::net::IpAddr>().is_ok()
+    {
+        let loc = format_location(
+            info.country_code.as_deref(),
+            info.country.as_deref(),
+            info.city.as_deref(),
+        );
+        return Ok((info.ip.trim().to_owned(), loc));
+    }
+    if let Ok(response) = client.get("https://ipapi.co/json/").send().await
+        && response.status().is_success()
+        && let Ok(info) = response.json::<IpApiCo>().await
+        && info.ip.trim().parse::<std::net::IpAddr>().is_ok()
+    {
+        let loc = format_location(
+            info.country_code.as_deref(),
+            info.country_name.as_deref(),
+            info.city.as_deref(),
+        );
+        return Ok((info.ip.trim().to_owned(), loc));
+    }
+    for url in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
+        if let Ok(response) = client.get(url).send().await
+            && response.status().is_success()
+            && let Ok(text) = response.text().await
+        {
+            let trimmed = text.trim();
+            if trimmed.parse::<std::net::IpAddr>().is_ok() {
+                return Ok((trimmed.to_owned(), None));
+            }
+        }
+    }
+    anyhow::bail!("IP adresi alınamadı")
+}
+
+fn sync_window_theme(window: &adw::ApplicationWindow) {
+    if adw::StyleManager::default().is_dark() {
+        window.add_css_class("spodpi-dark");
+        window.remove_css_class("spodpi-light");
+    } else {
+        window.add_css_class("spodpi-light");
+        window.remove_css_class("spodpi-dark");
+    }
+}
+
+fn install_css() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(
+        "
+        @keyframes spodpi-breathe {
+            0% {
+                opacity: 0.20;
+            }
+            100% {
+                opacity: 0.95;
+            }
+        }
+        .spodpi-glow-layer {
+            background-image:
+                radial-gradient(ellipse at 50% 34%, rgba(0, 212, 255, 0.22) 0%, rgba(59, 130, 246, 0.16) 28%, rgba(139, 92, 246, 0.10) 50%, rgba(11, 14, 23, 0.0) 76%);
+            animation: spodpi-breathe 4.8s ease-in-out infinite alternate;
+        }
+        window.spodpi-window.spodpi-dark {
+            background-image:
+                radial-gradient(ellipse at 52% 24%, rgba(59, 130, 246, 0.14) 0%, rgba(139, 92, 246, 0.08) 32%, rgba(11, 14, 23, 0.0) 68%),
+                linear-gradient(160deg, #0b0e17 0%, #0f1424 52%, #090c14 100%);
+            background-color: #0b0e17;
+        }
+        window.spodpi-window.spodpi-light {
+            background-image:
+                radial-gradient(ellipse at 52% 24%, rgba(0, 212, 255, 0.10) 0%, rgba(139, 92, 246, 0.08) 36%, rgba(255, 255, 255, 0.0) 70%),
+                linear-gradient(160deg, #f4f7fc 0%, #eef2fa 55%, #f7f9fd 100%);
+            background-color: #f4f7fc;
+        }
+        .spodpi-header {
+            background: transparent;
+            box-shadow: none;
+        }
+        .spodpi-sidebar,
+        .spodpi-sidebar list {
+            background: alpha(@window_fg_color, 0.02);
+        }
+        .warp-brand {
+            font-size: 32px;
+            font-weight: 800;
+            letter-spacing: 0.6px;
+        }
+        .mode-island {
+            border-radius: 15px;
+            background: alpha(@window_fg_color, 0.08);
+            transition: background 180ms ease;
+        }
+        .mode-island:hover {
+            background: alpha(@window_fg_color, 0.13);
+        }
+        .mode-island.mode-island-active {
+            background: linear-gradient(135deg, rgba(0, 212, 255, 0.18), rgba(139, 92, 246, 0.22));
+        }
+        .mode-island.mode-island-active:hover {
+            background: linear-gradient(135deg, rgba(0, 212, 255, 0.23), rgba(139, 92, 246, 0.27));
+        }
+        button.mode-island-header {
+            border-radius: 15px;
+            padding: 4px 16px;
+            min-height: 26px;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+        }
+        button.mode-island-header:hover {
+            background: transparent;
+        }
+        .mode-island-title {
+            font-size: 12px;
+            font-weight: 700;
+        }
+        .mode-island-active .mode-island-title {
+            color: #60a5fa;
+        }
+        .mode-island-clip {
+            background: transparent;
+        }
+        .mode-island-panel {
+            padding: 0 5px 5px 5px;
+        }
+        .mode-island-sep {
+            min-height: 1px;
+            margin: 2px 8px 4px 8px;
+            background: alpha(@window_fg_color, 0.09);
+        }
+        button.mode-island-item {
+            min-height: 28px;
+            border-radius: 10px;
+            padding: 4px 10px;
+            font-size: 12px;
+            font-weight: 600;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            transition: background 140ms ease, color 140ms ease;
+        }
+        button.mode-island-item:hover:not(:disabled) {
+            background: alpha(@window_fg_color, 0.10);
+        }
+        button.mode-island-item-active,
+        button.mode-island-item-active:hover {
+            background: alpha(#60a5fa, 0.16);
+            color: #60a5fa;
+        }
+        button.mode-island-item:disabled {
+            background: transparent;
+            opacity: 0.38;
+        }
+        .warp-switch {
+            min-width: 196px;
+            min-height: 54px;
+            border-radius: 999px;
+            padding: 5px;
+            border: 1px solid alpha(@window_fg_color, 0.10);
+            background: alpha(@window_fg_color, 0.12);
+            box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.24);
+            transition: background 240ms ease, box-shadow 240ms ease, border-color 240ms ease;
+        }
+        .warp-switch:hover {
+            background: alpha(@window_fg_color, 0.18);
+            border-color: alpha(#60a5fa, 0.35);
+        }
+        .warp-switch-on {
+            background: linear-gradient(135deg, #00d4ff 0%, #3b82f6 50%, #8b5cf6 100%);
+            border-color: rgba(196, 181, 253, 0.45);
+            box-shadow: 0 8px 28px rgba(59, 130, 246, 0.38);
+        }
+        .warp-switch-on:hover {
+            background: linear-gradient(135deg, #22d3ee 0%, #60a5fa 50%, #a78bfa 100%);
+            box-shadow: 0 10px 32px rgba(96, 165, 250, 0.48);
+        }
+        .warp-switch-busy {
+            background: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
+            box-shadow: 0 6px 20px rgba(99, 102, 241, 0.32);
+        }
+        .warp-thumb {
+            min-width: 44px;
+            min-height: 44px;
+            border-radius: 999px;
+            background: linear-gradient(180deg, #ffffff 0%, #eef2ff 100%);
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+        }
+        .warp-state-title {
+            font-size: 24px;
+            font-weight: 800;
+        }
+        .warp-state-on {
+            color: #60a5fa;
+        }
+        .warp-subtitle {
+            font-size: 13px;
+            opacity: 0.78;
+        }
+        .warp-error {
+            color: @error_color;
+            font-size: 12px;
+            padding: 8px 14px;
+            border-radius: 10px;
+            background: alpha(@error_color, 0.10);
+        }
+        .warp-bottom-bar {
+            border-radius: 14px;
+            padding: 12px 16px;
+            background: alpha(@window_fg_color, 0.04);
+            border: 1px solid alpha(@window_fg_color, 0.08);
+        }
+        .warp-info-key {
+            font-size: 11px;
+            font-weight: 600;
+            opacity: 0.60;
+        }
+        .warp-info-val {
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .warp-ip-pill {
+            border-radius: 8px;
+            padding: 3px 10px;
+            background: alpha(@window_fg_color, 0.08);
+            font-family: monospace;
+            font-size: 13px;
+            font-weight: 600;
+            transition: all 150ms ease;
+        }
+        .warp-ip-pill:hover {
+            background: linear-gradient(135deg, rgba(0, 212, 255, 0.18), rgba(139, 92, 246, 0.22));
+            color: #60a5fa;
+        }
+        ",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 }
 
 fn set_theme(theme: Theme) {
@@ -1517,6 +2680,15 @@ pub fn row(text: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
 
 pub fn button(strings: &Strings, id: &str) -> gtk::Button {
     gtk::Button::with_label(&strings.get(id))
+}
+
+fn mode_menu_item(title: &str) -> gtk::Button {
+    let text = gtk::Label::new(Some(title));
+    text.set_halign(gtk::Align::Center);
+    let button = gtk::Button::builder().child(&text).hexpand(true).build();
+    button.add_css_class("flat");
+    button.add_css_class("mode-island-item");
+    button
 }
 
 pub fn dropdown(strings: &Strings, items: &[&str], current: u32) -> gtk::DropDown {
