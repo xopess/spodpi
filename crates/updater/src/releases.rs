@@ -204,6 +204,53 @@ impl Release {
     pub async fn fetch(&self, client: &Client, filename: &str) -> Result<Response> {
         request_asset(client, &self.repository, &self.assets, filename).await
     }
+
+    pub fn release_url(&self) -> String {
+        format!(
+            "https://github.com/{}/releases/tag/v{}",
+            self.repository, self.version
+        )
+    }
+
+    pub async fn checksums(
+        &self,
+        client: &Client,
+        config: &UpdateConfig,
+    ) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
+        ensure!(
+            self.repository == config.repository,
+            "Güncelleme deposu değişti"
+        );
+        let sums = fetch_asset(client, &self.repository, &self.assets, "SHA256SUMS", 65_536).await?;
+        let signature = fetch_asset(
+            client,
+            &self.repository,
+            &self.assets,
+            "SHA256SUMS.sig",
+            64,
+        )
+        .await?;
+        verify::verify_signature(&config.key()?, &sums, &signature)?;
+        parse_checksums(&String::from_utf8(sums)?)
+    }
+}
+
+pub(crate) fn parse_checksums(content: &str) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hex_digest = parts.next().context("SHA256SUMS satırı geçersiz")?;
+        let filename = parts.next().context("SHA256SUMS dosya adı eksik")?;
+        let filename = filename.trim_start_matches('*');
+        let digest = verify::decode::<32>(hex_digest)?;
+        map.insert(filename.to_string(), digest);
+    }
+    ensure!(!map.is_empty(), "SHA256SUMS boş");
+    Ok(map)
 }
 
 #[derive(Clone, Debug, Deserialize)]

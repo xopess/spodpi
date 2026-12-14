@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use spodpi_updater::{
     appimage,
     releases::{self, Channel, Release, UpdateConfig},
+    system,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -264,12 +265,10 @@ impl Updates {
             release.version
         ));
         self.notes.set_label(&release.notes);
-        let install = if appimage::current().is_some() {
+        let install = if appimage::current().is_some() || system::is_system_install() {
             "updates-install"
-        } else if appimage::distribution_package() {
-            "package-update"
         } else {
-            "source-update"
+            "updates-open-release"
         };
         self.install_button.set_label(&ui.strings.get(install));
         self.install_button.set_visible(true);
@@ -285,37 +284,60 @@ impl Updates {
     }
 
     fn install(self: &Rc<Self>, ui: &Rc<Desktop>) {
-        let Some(path) = appimage::current() else {
-            let key = if appimage::distribution_package() {
-                "package-update"
-            } else {
-                "source-update"
-            };
-            ui.notify(&ui.strings.get(key));
-            return;
-        };
         let Some((config, release)) = self.available.borrow().clone() else {
             return;
         };
+        if appimage::current().is_none() && !system::is_system_install() {
+            let url = release.release_url();
+            if std::process::Command::new("xdg-open").arg(&url).spawn().is_err() {
+                ui.notify(&ui.strings.get("source-update"));
+            }
+            return;
+        }
         if self.busy.replace(true) {
             return;
         }
         self.install_button.set_sensitive(false);
+        self.later_button.set_sensitive(false);
+        self.status.set_label(&ui.strings.get("updating"));
+        let appimage_path = appimage::current();
         let updates = self.clone();
         ui.work(
             async move {
-                appimage::install(&path, &release, &config, spodpi_core::ipc::PROTOCOL_VERSION)
-                    .await
+                if let Some(path) = appimage_path {
+                    appimage::install(
+                        &path,
+                        &release,
+                        &config,
+                        spodpi_core::ipc::PROTOCOL_VERSION,
+                    )
+                    .await?;
+                    Ok(true)
+                } else {
+                    system::install(&release, &config, spodpi_core::ipc::PROTOCOL_VERSION).await?;
+                    Ok(false)
+                }
             },
             move |ui, result| {
                 updates.busy.set(false);
                 updates.install_button.set_sensitive(true);
+                updates.later_button.set_sensitive(true);
                 match result {
-                    Ok(()) => {
+                    Ok(is_appimage) => {
                         updates.dismiss();
-                        updates.status.set_label(&ui.strings.get("updated"));
+                        let msg = ui.strings.get(if is_appimage {
+                            "updated"
+                        } else {
+                            "updated-system"
+                        });
+                        updates.status.set_label(&msg);
+                        ui.notify(&msg);
                     }
-                    Err(error) => updates.status.set_label(&error.to_string()),
+                    Err(error) => {
+                        let msg = error.to_string();
+                        updates.status.set_label(&msg);
+                        ui.notify(&msg);
+                    }
                 }
             },
         );
