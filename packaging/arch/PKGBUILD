@@ -1,0 +1,55 @@
+pkgname=spodpi
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Desktop network profiles for DPI strategies, encrypted DNS and split routing'
+arch=('x86_64')
+url='https://github.com/xopess/spodpi'
+license=('MIT')
+depends=('ca-certificates' 'dbus' 'gcc-libs' 'gdk-pixbuf2' 'glibc' 'glib2' 'gtk4'
+         'hicolor-icon-theme' 'iproute2' 'libadwaita' 'nftables' 'polkit' 'systemd' 'xdg-utils')
+makedepends=('cmake' 'rust')
+checkdepends=('openssl' 'python')
+# GCC LTO objects in the AWS-LC archive are incompatible with the Rust linker.
+options=('!lto')
+optdepends=('wireguard-tools: WireGuard profiles'
+            'openvpn: OpenVPN profiles'
+            'iptables-nft: optional isolated Zapret backend')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        'pacman-managed-updates.patch')
+sha256sums=('1e7109a32d319cde02799726e8aec0236ccb46817813452132cc9a06cd1b30d1'
+            'b49eafd04744a14b2d0fab186259384d68e1f414a307ff83c03febdbddfffbdb')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    patch -Np1 -i "$srcdir/pacman-managed-updates.patch"
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export SPODPI_PACMAN_MANAGED=1
+    cargo build --frozen --release --workspace
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export SPODPI_PACMAN_MANAGED=1
+    cargo test --frozen --workspace
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 target/release/spodpi-gui "$pkgdir/usr/bin/spodpi-gui"
+    install -Dm755 target/release/spodpi-daemon "$pkgdir/usr/lib/spodpi/spodpi-daemon"
+    install -dm755 "$pkgdir/etc/spodpi" "$pkgdir/usr/lib/spodpi/engines"
+    install -Dm644 packaging/systemd/spodpi-daemon.service packaging/systemd/spodpi-boot.service -t "$pkgdir/usr/lib/systemd/system"
+    install -Dm644 packaging/systemd/spodpi.conf "$pkgdir/usr/lib/sysusers.d/spodpi.conf"
+    install -Dm644 packaging/systemd/60-spodpi-wireguard.conf "$pkgdir/usr/lib/sysctl.d/60-spodpi-wireguard.conf"
+    install -Dm644 packaging/dbus/io.github.spodpi.Spodpi.conf "$pkgdir/usr/share/dbus-1/system.d/io.github.spodpi.Spodpi.conf"
+    install -Dm644 packaging/dbus/io.github.spodpi.Spodpi.service "$pkgdir/usr/share/dbus-1/system-services/io.github.spodpi.Spodpi.service"
+    install -Dm644 packaging/polkit/io.github.spodpi.Spodpi.policy "$pkgdir/usr/share/polkit-1/actions/io.github.spodpi.Spodpi.policy"
+    install -Dm644 packaging/io.github.spodpi.Spodpi.desktop "$pkgdir/usr/share/applications/io.github.spodpi.Spodpi.desktop"
+    install -Dm644 assets/io.github.spodpi.Spodpi.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.github.spodpi.Spodpi.png"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md THIRD_PARTY_NOTICES.txt -t "$pkgdir/usr/share/doc/$pkgname"
+}

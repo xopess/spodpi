@@ -1,0 +1,12 @@
+--- a/crates/updater/src/system.rs
++++ b/crates/updater/src/system.rs
+@@ -18,6 +18,9 @@
+     if appimage::current().is_some() {
+         return false;
+     }
++    if option_env!("SPODPI_PACMAN_MANAGED").is_some() {
++        return false;
++    }
+     std::env::current_exe().is_ok_and(|path| {
+         matches!(
+             path.parent().and_then(Path::to_str),

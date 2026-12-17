@@ -30,6 +30,33 @@ sudo apt install ./spodpi_1.0.0-1_amd64.deb
 
 Paket arayüzü, daemon’u ve masaüstü girdisini kurar. Uygulama menüsünde **Spodpi** diye arayın. Daha eski glibc kullanan dağıtımlarda paketi hedef dağıtımda yeniden derleyin.
 
+### Arch Linux, CachyOS ve diğer Arch tabanlı dağıtımlar
+
+1.0.0 sürümünü Arch Linux, CachyOS ve EndeavourOS üzerinde kaynaktan kurmak için:
+
+```sh
+sudo pacman -Syu --needed base-devel git rust cmake gtk4 libadwaita iproute2 nftables polkit
+git clone --branch v1.0.0 https://github.com/xopess/spodpi.git
+cd spodpi
+cargo build --locked --release --workspace
+sudo sh packaging/install.sh install
+```
+
+Bu depodaki [PKGBUILD](packaging/arch/PKGBUILD) ile pacman’in takip ettiği bir paket de oluşturabilirsiniz. Tarifin bulunduğu kaynak dizininden, normal kullanıcıyla çalıştırın:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+Spodpi daha önce kurulum betiğiyle kurulmuşsa pacman paketine geçmeden önce eski kurulumun kaynak dizininde `sudo sh packaging/install.sh uninstall` çalıştırın. Bu işlem kullanıcı ayarlarını ve kayıtlı profilleri korur.
+
+[DPI motorları](#motor-kurulumu) ayrı kurulur. WireGuard veya OpenVPN kullanacaksanız sırasıyla `wireguard-tools` veya `openvpn` paketini yükleyin. DoH/DoT için [systemd-resolved koşullarına](#şifreli-dns-ve-wireguard) bakın.
+
+Uygulama menüsünden **Spodpi**’yi açın. D-Bus servisi gerektiğinde başlatır. Arayüz daemon’a ulaşamıyorsa `sudo systemctl start spodpi-daemon.service` çalıştırın. Pacman paketiyle kurduysanız ve kayıtlı profilin sistem açılışında uygulanmasını istiyorsanız arayüzde açılış profilini kaydedip `sudo systemctl add-wants multi-user.target spodpi-boot.service` çalıştırın.
+
+`yay -S spodpi` komutu [paket AUR’a gönderildikten](#aurda-yayımlama) sonra kullanılabilir.
+
 ### AppImage ve ayrı daemon
 
 Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-1.0.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
@@ -96,6 +123,7 @@ Grafik arayüzdeki kapsamlar nftables kullanır. Önceki profiller için Zapret�
 **Güncellemeler → Sürüm denetle** uygulamanın resmi GitHub kanalını sorgular. Varsayılan **Kararlı** kanal ön sürümleri atlar. **Beta** kanal ön sürümleri de görür. Otomatik denetim kapatılabilir. [Spodpi yayınları](https://github.com/xopess/spodpi/releases)
 
 - Yazılabilir, kullanıcıya ait bir AppImage için uygulama Ed25519 imzası ve SHA-256 doğrulamasından sonra güncellemeyi uygular. Sağlık kontrolü başarısız olursa önceki AppImage geri yüklenir.
+- Arch paketini AUR’dan kurduysanız `yay -Syu` ile güncelleyin. Yerel paket için yeni tarifle `makepkg -si` çalıştırın. Daemon çalışıyorsa güncelleme sonrası `sudo systemctl restart spodpi-daemon.service` çalıştırıp arayüzü yeniden açın.
 - Debian paketi ve ayrı daemon yönetici tarafından güncellenir. Yeni `.deb` dosyasını `apt install ./yeni-paket.deb` ile veya yeni daemon arşivini ilgili kurulum adımıyla kurun.
 - İmzalı profil katalogları yayımlandığında **İmzalı verileri güncelle** üzerinden yüklenebilir. Motor dosyaları kendi resmi kaynaklarından güncellenir.
 - Kendi dağıtımınızı oluştururken [güncelleme yapılandırması örneği](packaging/updates.toml.example) ile depo ve güvenilen açık anahtar belirleyebilirsiniz.
@@ -126,6 +154,7 @@ Sorun bildirirken dağıtım, Spodpi ve motor sürümünü, seçili DNS biçimin
 
 Önce **Durdur**’a basın. Sistem açılışında başlatmayı etkinleştirdiyseniz ayarı kapatıp kaydedin ve arayüzden çıkın.
 
+- Arch paketi için önce `sudo systemctl stop spodpi-daemon.service spodpi-boot.service`, ardından `sudo pacman -R spodpi` çalıştırın.
 - Debian paketi için `sudo apt remove spodpi`.
 - Betikle kurulan uygulama veya ayrı daemon için aynı kaynak ya da açılmış arşiv dizininden `sudo sh packaging/install.sh uninstall`.
 - AppImage dosyasını dosya yöneticisinden kaldırabilirsiniz.
@@ -141,6 +170,26 @@ cargo test --locked --workspace
 ```
 
 Paketleme giriş noktaları `cargo deb -p spodpi-gui --no-build --locked` ve [AppImage derleme betiğidir](packaging/appimage/build.sh). Tam ağ ve daemon testi için ayrı bir VM veya ağ ad alanı kullanın. [Saha testi ve imzalama adımları](qa/SAHA.md)
+
+### AUR’da yayımlama
+
+`yay`, Arch User Repository (AUR) paketlerini kuran bir istemcidir. Kaynaktan kararlı sürüm derleyen bu tarifin paket adı `spodpi`. Göndermeden önce [resmi paket deposunda](https://archlinux.org/packages/?q=spodpi) ve [AUR’da](https://aur.archlinux.org/packages?K=spodpi) adı kontrol edin. [AUR gönderim kuralları](https://wiki.archlinux.org/title/AUR_submission_guidelines)
+
+1. [AUR hesabınıza](https://aur.archlinux.org/register) SSH **açık anahtarınızı** ekleyin. `ssh aur@aur.archlinux.org help` ile erişimi doğrulayın.
+2. `packaging/arch` içinde `makepkg --verifysource` çalıştırın ve paketi temiz bir Arch ortamında derleyin. Arch `devtools` kullanıyorsanız `extra-x86_64-build` bu kontrolü temiz chroot’ta yapar.
+3. AUR deposuna yalnızca paketleme dosyalarını gönderin. Aşağıdaki komutları Spodpi kaynak dizininde çalıştırın.
+
+   ```sh
+   git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/spodpi.git ../spodpi-aur
+   cp packaging/arch/PKGBUILD packaging/arch/pacman-managed-updates.patch ../spodpi-aur/
+   cd ../spodpi-aur
+   makepkg --printsrcinfo > .SRCINFO
+   git add PKGBUILD .SRCINFO pacman-managed-updates.patch
+   git commit -m "Add spodpi 1.0.0-1"
+   git push -u origin master
+   ```
+
+Gönderimden sonra [AUR paket sayfasını](https://aur.archlinux.org/packages/spodpi) kontrol edin. Yeni sürümlerde `pkgver` değerini değiştirin ve `pkgrel=1` yapın. Aynı upstream sürümünde yalnızca paketleme değişirse `pkgrel` değerini artırın. Kaynak veya yama değiştiğinde `pacman-contrib` paketindeki `updpkgsums` ile SHA-256 özetlerini güncelleyin. Paketi yeniden sınayın ve `makepkg --printsrcinfo > .SRCINFO` çalıştırıp iki dosyayı da AUR’a gönderin.
 
 ## Lisans
 
