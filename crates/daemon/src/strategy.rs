@@ -1,15 +1,15 @@
 use crate::{
-    engines::{EngineConfig, RunningEngine, Scope},
+    engines::{EngineConfig, RunningEngine, Scope, validate_custom_dpi_args},
     process,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use spodpi_core::{
-    config::{DpiMethod, Profile, ProfileError, Strategy, TrafficMode},
+    config::{DpiMethod, ProbeTarget, Profile, ProfileError, Strategy, TrafficMode},
     domain::Domain,
     profiles::Catalog,
 };
-use std::{collections::BTreeSet, path::Path, process::Stdio, time::Duration};
+use std::{net::IpAddr, path::Path, process::Stdio, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, timeout},
@@ -17,8 +17,8 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Score {
-    successes: usize,
-    total_millis: u64,
+    pub successes: usize,
+    pub total_millis: u64,
 }
 
 impl Score {
@@ -39,6 +39,22 @@ pub struct Progress {
     pub error: Option<String>,
     pub done: bool,
     pub measurements: Vec<String>,
+}
+
+pub fn parse_probe_target(raw: &str) -> Result<ProbeTarget> {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        Ok(ProbeTarget::Ip(ip))
+    } else {
+        Ok(ProbeTarget::Domain(
+            trimmed.parse::<Domain>().context("Geçersiz test hedefi")?,
+        ))
+    }
+}
+
+/// HTTP yanıt kodunu ulaşılabilirlik açısından değerlendirir (5xx sunucu hataları başarı sayılmaz — O23).
+pub fn is_http_reachable_status(code: u16) -> bool {
+    code < 400 || matches!(code, 401 | 403 | 404 | 405 | 429)
 }
 
 pub async fn run(
@@ -68,29 +84,39 @@ async fn measure(
     mut cancel: watch::Receiver<bool>,
     account: (u32, u32),
 ) -> Result<Option<DpiMethod>> {
+    validate_custom_dpi_args(&profile.custom_dpi_args)?;
+    let selected_ips: Vec<String> = profile
+        .selected_ip_targets()?
+        .into_iter()
+        .map(|t| t.to_nft_element())
+        .collect();
     let domains = match profile.selected_domains(catalog) {
         Err(ProfileError::Empty) if profile.traffic_mode == TrafficMode::System => catalog
             .services
             .values()
             .flat_map(|service| service.domains.iter().cloned())
             .collect(),
+        Err(ProfileError::Empty) if !selected_ips.is_empty() => Default::default(),
         result => result?,
     };
-    let mut probe_domains: BTreeSet<Domain> = profile.domains.clone();
-    for id in &profile.services {
-        if let Some(service) = catalog.services.get(id) {
-            probe_domains.extend(service.probes.iter().cloned());
-        }
-    }
-    if probe_domains.is_empty() && profile.traffic_mode == TrafficMode::System {
+    let mut probe_targets = profile.probe_targets(catalog);
+    if probe_targets.is_empty() && profile.traffic_mode == TrafficMode::System {
         for service in catalog.services.values() {
-            probe_domains.extend(service.probes.iter().cloned());
+            for probe in service.probes.iter().take(2) {
+                probe_targets.push(ProbeTarget::Domain(probe.clone()));
+            }
         }
     }
-    if probe_domains.is_empty() {
-        probe_domains.extend(domains.iter().cloned());
-    }
-    let probe_domains: Vec<_> = probe_domains.into_iter().take(6).collect();
+    let probe_args: Vec<String> = probe_targets
+        .into_iter()
+        .take(6)
+        .map(|t| t.display_host())
+        .collect();
+    ensure!(
+        !probe_args.is_empty(),
+        "Strateji testi için geçerli hedef bulunamadı"
+    );
+
     let isp = catalog
         .isps
         .get(&profile.isp)
@@ -98,11 +124,11 @@ async fn measure(
     let methods = isp.available_methods();
     progress.send_modify(|state| state.count = methods.len());
     let baseline = tokio::select! {
-        result = probe(&probe_domains, None, account) => result?,
+        result = probe(&probe_args, None, account) => result?,
         _ = cancel.wait_for(|value| *value) => return Ok(None),
     };
     let mut best = baseline;
-    log_measurement(progress, "Doğrudan", baseline, probe_domains.len());
+    log_measurement(progress, "Doğrudan", baseline, probe_args.len());
     let mut winner = None;
     let mut first_failure = None;
     let mut tested_successfully = false;
@@ -112,8 +138,10 @@ async fn measure(
         }
         let config = EngineConfig {
             domains: &domains,
+            ipset: &selected_ips,
             strategy: method.fallback_strategy(),
             dpi_method: Some(method),
+            custom_dpi_args: &profile.custom_dpi_args,
             quic_mode: profile.quic_mode,
             scope: Scope::Probe,
             account,
@@ -127,14 +155,14 @@ async fn measure(
         match candidate {
             Ok(mut candidate) => {
                 let score = tokio::select! {
-                    result = candidate.test(&probe_domains, account) => Some(result),
+                    result = candidate.test(&probe_args, account) => Some(result),
                     _ = cancel.wait_for(|value| *value) => None,
                 };
                 candidate.stop().await?;
                 let Some(score) = score else { return Ok(None) };
                 match score {
                     Ok(score) => {
-                        log_measurement(progress, method.label(), score, probe_domains.len());
+                        log_measurement(progress, method.label(), score, probe_args.len());
                         tested_successfully = true;
                         if score.beats(best) {
                             best = score;
@@ -183,7 +211,7 @@ fn log_measurement(
     });
 }
 
-pub async fn probe(domains: &[Domain], port: Option<u16>, account: (u32, u32)) -> Result<Score> {
+pub async fn probe(targets: &[String], port: Option<u16>, account: (u32, u32)) -> Result<Score> {
     let path = std::env::current_exe()?;
     let path = Path::new(&path);
     process::ensure_root_file(path)?;
@@ -192,7 +220,7 @@ pub async fn probe(domains: &[Domain], port: Option<u16>, account: (u32, u32)) -
     command
         .arg("--probe")
         .arg(port.unwrap_or_default().to_string());
-    command.args(domains.iter().map(Domain::as_str));
+    command.args(targets);
     let output = timeout(
         Duration::from_secs(10),
         command
@@ -206,7 +234,7 @@ pub async fn probe(domains: &[Domain], port: Option<u16>, account: (u32, u32)) -
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-pub async fn worker(port: u16, domains: Vec<Domain>) -> Result<()> {
+pub async fn worker(port: u16, targets: Vec<ProbeTarget>) -> Result<()> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_millis(2800))
         .redirect(reqwest::redirect::Policy::none())
@@ -217,14 +245,13 @@ pub async fn worker(port: u16, domains: Vec<Domain>) -> Result<()> {
     }
     let client = builder.build()?;
     let mut tasks = tokio::task::JoinSet::new();
-    for domain in domains {
+    for target in targets {
         let client = client.clone();
         tasks.spawn(async move {
             let start = Instant::now();
-            let response = client.get(format!("https://{domain}/")).send().await.ok()?;
+            let response = client.get(target.https_url()).send().await.ok()?;
             let code = response.status().as_u16();
-            (code < 400 || matches!(code, 401 | 403 | 404 | 405 | 429))
-                .then_some(start.elapsed().as_millis() as u64)
+            is_http_reachable_status(code).then_some(start.elapsed().as_millis() as u64)
         });
     }
     let mut score = Score::default();
@@ -240,7 +267,8 @@ pub async fn worker(port: u16, domains: Vec<Domain>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Score;
+    use super::{Score, is_http_reachable_status, parse_probe_target};
+    use spodpi_core::config::ProbeTarget;
 
     #[test]
     fn ranking_prefers_reachability_and_requires_observable_latency_improvement() {
@@ -270,5 +298,27 @@ mod tests {
             .beats(baseline)
         );
         assert!(!Score::default().beats(Score::default()));
+    }
+
+    #[test]
+    fn probe_targets_parse_domains_and_ips_and_reject_5xx_as_unreachable() {
+        assert!(matches!(
+            parse_probe_target("discord.com").unwrap(),
+            ProbeTarget::Domain(_)
+        ));
+        assert!(matches!(
+            parse_probe_target("1.1.1.1").unwrap(),
+            ProbeTarget::Ip(_)
+        ));
+        assert!(matches!(
+            parse_probe_target("2001:db8::1").unwrap(),
+            ProbeTarget::Ip(_)
+        ));
+        assert!(parse_probe_target("not valid!").is_err());
+
+        assert!(is_http_reachable_status(200));
+        assert!(is_http_reachable_status(405));
+        assert!(!is_http_reachable_status(500));
+        assert!(!is_http_reachable_status(503));
     }
 }

@@ -1,5 +1,5 @@
 pkgname=spodpi
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc='Desktop network profiles for DPI strategies, encrypted DNS and split routing'
 arch=('x86_64')
@@ -28,21 +28,26 @@ prepare() {
 build() {
     cd "$pkgname-$pkgver"
     export SPODPI_PACMAN_MANAGED=1
+    export SPODPI_PACKAGE_MANAGER=pacman
     cargo build --frozen --release --workspace
 }
 
 check() {
     cd "$pkgname-$pkgver"
     export SPODPI_PACMAN_MANAGED=1
+    export SPODPI_PACKAGE_MANAGER=pacman
     cargo test --frozen --workspace
 }
 
 package() {
     cd "$pkgname-$pkgver"
     install -Dm755 target/release/spodpi-gui "$pkgdir/usr/bin/spodpi-gui"
+    ln -s spodpi-gui "$pkgdir/usr/bin/spodpi"
     install -Dm755 target/release/spodpi-daemon "$pkgdir/usr/lib/spodpi/spodpi-daemon"
     install -dm755 "$pkgdir/etc/spodpi" "$pkgdir/usr/lib/spodpi/engines"
     install -Dm644 packaging/systemd/spodpi-daemon.service packaging/systemd/spodpi-boot.service -t "$pkgdir/usr/lib/systemd/system"
+    install -dm755 "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s ../spodpi-boot.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service"
     install -Dm644 packaging/systemd/spodpi.conf "$pkgdir/usr/lib/sysusers.d/spodpi.conf"
     install -Dm644 packaging/systemd/60-spodpi-wireguard.conf "$pkgdir/usr/lib/sysctl.d/60-spodpi-wireguard.conf"
     install -Dm644 packaging/dbus/io.github.spodpi.Spodpi.conf "$pkgdir/usr/share/dbus-1/system.d/io.github.spodpi.Spodpi.conf"

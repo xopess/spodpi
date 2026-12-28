@@ -1,5 +1,11 @@
-use crate::network::iptables::{self, Isolated};
-use crate::process::{self, RUNTIME};
+use crate::{
+    network::{
+        BYPASS_MASK, DESYNC_MARK, HOST_SYN_MARK, PROBE_SYN_MARK, QUIC_TAG_MARK, QUIC_TTL1_MARK,
+        http_proxy::probe_socks5_ready,
+        iptables::{self, Isolated},
+    },
+    process::{self, FileGuard, RUNTIME, stop_child},
+};
 use anyhow::{Context, Result, ensure};
 use spodpi_core::{
     config::{DpiMethod, DpiPlan, EngineKind, QuicMode, Strategy},
@@ -8,8 +14,9 @@ use spodpi_core::{
 use std::{
     collections::BTreeSet,
     fs,
-    net::{Ipv4Addr, TcpListener},
-    path::Path,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -20,8 +27,7 @@ use tokio::{
 
 const HOST_TABLE: &str = "spodpi_dpi";
 const PROBE_TABLE: &str = "spodpi_probe";
-use crate::network::{BYPASS_MASK, DESYNC_MARK};
-use crate::process::stop_child;
+const LISTS_SUBDIR: &str = "lists";
 const TCP_PORTS_NFT: &str = "80, 443, 2053, 2083, 2087, 2096, 8080, 8443, 8880";
 pub(crate) const TCP_PORTS_NFQWS: &str = "80,443,2053,2083,2087,2096,8080,8443,8880";
 const VOICE_UDP_PORTS_NFT: &str = "3478-3479, 19294-19344, 50000-65535";
@@ -59,8 +65,10 @@ impl Scope {
 #[derive(Clone, Copy)]
 pub struct EngineConfig<'a> {
     pub domains: &'a BTreeSet<Domain>,
+    pub ipset: &'a [String],
     pub strategy: Strategy,
     pub dpi_method: Option<DpiMethod>,
+    pub custom_dpi_args: &'a str,
     pub quic_mode: QuicMode,
     pub scope: Scope,
     pub account: (u32, u32),
@@ -81,12 +89,12 @@ pub trait Engine: Send {
     fn status(&mut self) -> Result<EngineStatus>;
     async fn test(
         &mut self,
-        domains: &[Domain],
+        targets: &[String],
         account: (u32, u32),
     ) -> Result<crate::strategy::Score> {
         let status = self.status()?;
         ensure!(status.running, "Test motoru çalışmıyor");
-        crate::strategy::probe(domains, status.proxy_port, account).await
+        crate::strategy::probe(targets, status.proxy_port, account).await
     }
 }
 
@@ -99,8 +107,8 @@ pub enum RunningEngine {
 impl RunningEngine {
     pub async fn start(kind: EngineKind, config: EngineConfig<'_>) -> Result<Self> {
         ensure!(
-            config.unfiltered || !config.domains.is_empty(),
-            "Boş alan adı listesi"
+            config.unfiltered || !config.domains.is_empty() || !config.ipset.is_empty(),
+            "Boş alan adı veya IP hedef listesi"
         );
         match kind {
             EngineKind::Zapret if !config.unfiltered && iptables::configured()? => {
@@ -133,13 +141,13 @@ impl RunningEngine {
 
     pub async fn test(
         &mut self,
-        domains: &[Domain],
+        targets: &[String],
         account: (u32, u32),
     ) -> Result<crate::strategy::Score> {
         match self {
-            Self::Zapret(engine) => engine.test(domains, account).await,
-            Self::ByeDpi(engine) => engine.test(domains, account).await,
-            Self::Isolated(engine) => engine.test(domains, account).await,
+            Self::Zapret(engine) => engine.test(targets, account).await,
+            Self::ByeDpi(engine) => engine.test(targets, account).await,
+            Self::Isolated(engine) => engine.test(targets, account).await,
         }
     }
 }
@@ -171,7 +179,7 @@ impl ActiveEngines {
                     process::pinned_engine(EngineKind::ByeDpi)?;
                 }
             }
-            DpiPlan::DnsOnly => {}
+            DpiPlan::DnsOnly | DpiPlan::TunnelOnly => {}
         }
         Ok(())
     }
@@ -188,6 +196,9 @@ impl ActiveEngines {
             "{}",
             spodpi_core::config::ProfileError::Empty
         );
+        if plan.starts_nfqws() {
+            validate_custom_dpi_args(config.custom_dpi_args)?;
+        }
         let unfiltered = EngineConfig {
             unfiltered: true,
             ..config
@@ -201,7 +212,8 @@ impl ActiveEngines {
             DpiPlan::Split {
                 services: false, ..
             }
-            | DpiPlan::DnsOnly => None,
+            | DpiPlan::DnsOnly
+            | DpiPlan::TunnelOnly => None,
         };
         let applications = if matches!(
             plan,
@@ -226,6 +238,10 @@ impl ActiveEngines {
             primary,
             applications,
         })
+    }
+
+    pub fn dpi_active(&self) -> bool {
+        self.primary.is_some() || self.applications.is_some()
     }
 
     pub fn isolated(&self) -> bool {
@@ -265,6 +281,8 @@ pub struct Zapret {
     child: Child,
     scope: Scope,
     backlog: Backlog,
+    list_path: Option<PathBuf>,
+    ipset_path: Option<PathBuf>,
 }
 
 impl Engine for Zapret {
@@ -273,21 +291,31 @@ impl Engine for Zapret {
         let scope = config.scope;
         let queue = scope.queue();
         let _ = process::tool("nft")?;
+        validate_custom_dpi_args(config.custom_dpi_args)?;
         ensure!(!queue_ready(queue), "NFQUEUE {queue} zaten kullanımda");
         let list = hostlist(&config)?;
+        let mut list_guard = list.as_ref().map(|p| FileGuard::new(PathBuf::from(p)));
+        let ipset = ipset_file(&config)?;
+        let mut ipset_guard = ipset.as_ref().map(|p| FileGuard::new(PathBuf::from(p)));
+        ensure!(
+            config.unfiltered || list.is_some() || ipset.is_some(),
+            "nfqws için geçerli alan adı veya IP hedefi bulunamadı"
+        );
+        let args = nfqws_command_args(&config, list.as_deref(), ipset.as_deref())?;
         let mut child = process::command(program)
-            .args(nfqws_command_args(&config, list.as_deref()))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .inspect_err(|_| remove_hostlist(list.as_deref()))
             .context("nfqws başlatılamadı")?;
         let stderr = process::stderr_tail(&mut child);
         let mut engine = Self {
             child,
             scope,
             backlog: Backlog::default(),
+            list_path: list.map(PathBuf::from),
+            ipset_path: ipset.map(PathBuf::from),
         };
         let result = async {
             wait_ready(&mut engine.child, || async { queue_ready(queue) }).await?;
@@ -297,8 +325,13 @@ impl Engine for Zapret {
         .await;
         if let Err(error) = result {
             let _ = stop_child(&mut engine.child).await;
-            remove_hostlist(list.as_deref());
             return Err(process::startup_error(error, stderr).await);
+        }
+        if let Some(g) = &mut list_guard {
+            g.defuse();
+        }
+        if let Some(g) = &mut ipset_guard {
+            g.defuse();
         }
         Ok(engine)
     }
@@ -306,7 +339,12 @@ impl Engine for Zapret {
     async fn stop(&mut self) -> Result<()> {
         let rules = remove_table(self.scope.table()).await;
         let process = stop_child(&mut self.child).await;
-        let _ = fs::remove_file(Path::new(RUNTIME).join(self.scope.list()));
+        if let Some(path) = self.list_path.take() {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = self.ipset_path.take() {
+            let _ = fs::remove_file(path);
+        }
         rules.and(process)
     }
 
@@ -330,15 +368,21 @@ fn native_rules(config: &EngineConfig<'_>) -> String {
         Scope::Host => format!("meta skuid != {uid}"),
         Scope::Probe => format!("meta skuid {uid}"),
     };
-    let quic_rule = match (config.quic_mode, config.unfiltered, scope) {
-        (QuicMode::Off, _, _) | (_, _, Scope::Probe) => String::new(),
-        (QuicMode::Block, true, Scope::Host) => format!(
-            "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK:#x} == 0 udp dport 443 reject\n"
-        ),
-        (QuicMode::Block, false, Scope::Host) => quic_block_rules(table, &scope_match, queue),
-        (QuicMode::Desync, _, Scope::Host) => format!(
-            "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK:#x} == 0 udp dport 443 ct original packets 1-6 queue num {queue} bypass\n"
-        ),
+    let ip_only_split = !config.unfiltered && config.domains.is_empty() && !config.ipset.is_empty();
+    let quic_rule = if ip_only_split {
+        // Yalnız IP seçiminde filtresiz/alan-adı bazlı QUIC kuralı kurulmaz (Y01).
+        String::new()
+    } else {
+        match (config.quic_mode, config.unfiltered, scope) {
+            (QuicMode::Off, _, _) | (_, _, Scope::Probe) => String::new(),
+            (QuicMode::Block, true, Scope::Host) => format!(
+                "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK:#x} == 0 udp dport 443 reject\n"
+            ),
+            (QuicMode::Block, false, Scope::Host) => quic_block_rules(table, &scope_match, queue),
+            (QuicMode::Desync, _, Scope::Host) => format!(
+                "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK:#x} == 0 udp dport 443 ct original packets 1-6 queue num {queue} bypass\n"
+            ),
+        }
     };
     let discord_voice_rule = if needs_discord_voice(config) {
         format!(
@@ -348,13 +392,19 @@ fn native_rules(config: &EngineConfig<'_>) -> String {
         String::new()
     };
     let mut handshake = String::new();
-    if nfqws_method_args(config)
+    let custom_needs_syn = validate_custom_dpi_args(config.custom_dpi_args)
+        .unwrap_or_default()
         .iter()
-        .any(|arg| arg.starts_with("--wssize=") || arg.starts_with("--dpi-desync-autottl="))
+        .any(|arg| arg.starts_with("--wssize=") || arg.starts_with("--dpi-desync-autottl="));
+    if custom_needs_syn
+        || nfqws_method_args(config)
+            .iter()
+            .any(|arg| arg.starts_with("--wssize=") || arg.starts_with("--dpi-desync-autottl="))
     {
+        // HOST_SYN_MARK ve PROBE_SYN_MARK VPN_BYPASS_MARK ile tamamen ayrıktır (Y19).
         let bit = match scope {
-            Scope::Host => 0x00400000,
-            Scope::Probe => 0x00800000,
+            Scope::Host => HOST_SYN_MARK,
+            Scope::Probe => PROBE_SYN_MARK,
         };
         handshake = format!(
             "add rule inet {table} output oifname != \"lo\" {scope_match} meta mark & {BYPASS_MASK:#x} == 0 tcp dport {{ {TCP_PORTS_NFT} }} tcp flags & (syn|ack) == syn ct mark set ct mark | {bit:#x}\nadd rule inet {table} input iifname != {{ \"lo\", \"spodpi-ovpn\", \"spodpi-wg\" }} ct direction reply ct mark & {bit:#x} != 0 tcp sport {{ {TCP_PORTS_NFT} }} tcp flags & (syn|ack) == (syn|ack) queue num {queue} bypass\n"
@@ -374,11 +424,13 @@ pub struct ByeDpi {
 impl Engine for ByeDpi {
     async fn start(config: EngineConfig<'_>) -> Result<Self> {
         let program = process::pinned_engine(EngineKind::ByeDpi)?;
+        // İç motor her zaman loopback'e (127.0.0.1) bağlanır; LAN paylaşımı LanSocksBridge ile yapılır (Y13).
         for attempt in 1..=3 {
             let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
                 .local_addr()?
                 .port();
             let list = hostlist(&config)?;
+            let mut list_guard = list.as_ref().map(|p| FileGuard::new(PathBuf::from(p)));
             let mut command = process::command(&program);
             process::unprivileged(&mut command, config.account.0, config.account.1);
             command.args(["--ip", "127.0.0.1", "--port", &port.to_string()]);
@@ -394,18 +446,15 @@ impl Engine for ByeDpi {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .inspect_err(|_| remove_hostlist(list.as_deref()))
                 .context("ciadpi başlatılamadı")?;
             let stderr = process::stderr_tail(&mut child);
+            let probe_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let ready = wait_ready(&mut child, || async {
-                tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-                    .await
-                    .is_ok()
+                probe_socks5_ready(probe_addr).await
             })
             .await;
             if let Err(error) = ready {
                 let _ = stop_child(&mut child).await;
-                remove_hostlist(list.as_deref());
                 let error = process::startup_error(error, stderr).await;
                 if attempt < 3
                     && error
@@ -416,6 +465,9 @@ impl Engine for ByeDpi {
                     continue;
                 }
                 return Err(error);
+            }
+            if let Some(g) = &mut list_guard {
+                g.defuse();
             }
             return Ok(Self {
                 child,
@@ -452,11 +504,11 @@ fn quic_block_rules(table: &str, scope_match: &str, queue: u16) -> String {
         "add chain inet {table} quic_verdict {{ type filter hook output priority mangle + 1; policy accept; }}\n"
     );
     use std::fmt::Write;
-    // Reassembled Initials are reinjected from nfqws's socket. Carry
-    // classification across reinjection, independently of its UID and fwmark.
     let vpn_marks = BYPASS_MASK & !DESYNC_MARK;
+    let clear_ttl1 = !QUIC_TTL1_MARK;
+    let clear_tag = !QUIC_TAG_MARK;
     let classified = format!(
-        "oifname != \"lo\" meta mark & {vpn_marks:#x} == 0 udp dport 443 @th,64,8 & 0xc0 == 0xc0 meta mark & 0x02000000 != 0"
+        "oifname != \"lo\" meta mark & {vpn_marks:#x} == 0 udp dport 443 @th,64,8 & 0xc0 == 0xc0 meta mark & {QUIC_TAG_MARK:#x} != 0"
     );
     for (family, field, address_type) in [
         ("ip", "ip ttl", "ipv4_addr"),
@@ -465,8 +517,7 @@ fn quic_block_rules(table: &str, scope_match: &str, queue: u16) -> String {
         let set = format!("quic_blocked_{family}");
         let flow = format!("{family} saddr . udp sport . {family} daddr");
         writeln!(rules, "add set inet {table} {set} {{ type {address_type} . inet_service . {address_type}; flags dynamic,timeout; timeout 2s; size 4096; }}").unwrap();
-        writeln!(rules, "add rule inet {table} output {select} {field} 1 meta mark set meta mark | 0x01000000 {field} set 2").unwrap();
-        // Only the first fragment of a reassembled ClientHello is tagged.
+        writeln!(rules, "add rule inet {table} output {select} {field} 1 meta mark set meta mark | {QUIC_TTL1_MARK:#x} {field} set 2").unwrap();
         writeln!(
             rules,
             "add rule inet {table} quic_verdict {classified} {field} 1 add @{set} {{ {flow} }}"
@@ -478,12 +529,12 @@ fn quic_block_rules(table: &str, scope_match: &str, queue: u16) -> String {
         )
         .unwrap();
         writeln!(rules, "add rule inet {table} quic_verdict {classified} meta mark & {DESYNC_MARK:#x} != 0 {flow} @{set} drop").unwrap();
-        writeln!(rules, "add rule inet {table} quic_verdict {classified} meta mark & 0x01000000 != 0 {field} 2 {field} set 1 meta mark set meta mark & 0xfeffffff").unwrap();
+        writeln!(rules, "add rule inet {table} quic_verdict {classified} meta mark & {QUIC_TTL1_MARK:#x} != 0 {field} 2 {field} set 1 meta mark set meta mark & {clear_ttl1:#x}").unwrap();
     }
-    writeln!(rules, "add rule inet {table} output {select} meta mark set meta mark | 0x02000000 queue num {queue} bypass").unwrap();
+    writeln!(rules, "add rule inet {table} output {select} meta mark set meta mark | {QUIC_TAG_MARK:#x} queue num {queue} bypass").unwrap();
     writeln!(
         rules,
-        "add rule inet {table} quic_verdict {classified} meta mark set meta mark & 0xfdffffff"
+        "add rule inet {table} quic_verdict {classified} meta mark set meta mark & {clear_tag:#x}"
     )
     .unwrap();
     rules
@@ -705,19 +756,158 @@ fn needs_discord_voice(config: &EngineConfig<'_>) -> bool {
                 .any(|domain| domain.as_str() == "discord.com"))
 }
 
-pub fn nfqws_command_args(config: &EngineConfig<'_>, list: Option<&str>) -> Vec<String> {
+const ALLOWED_NFQWS_BOOL_FLAGS: &[&str] = &[
+    "--hostcase",
+    "--domcase",
+    "--hostnospace",
+    "--methodeol",
+    "--unixeol",
+    "--hostdot",
+    "--hosttab",
+];
+
+const ALLOWED_NFQWS_KV_FLAGS: &[&str] = &[
+    "--dpi-desync",
+    "--dpi-desync-repeats",
+    "--dpi-desync-skip-nosni",
+    "--dpi-desync-split-pos",
+    "--dpi-desync-split-seqovl",
+    "--dpi-desync-split-http-req",
+    "--dpi-desync-split-tls",
+    "--dpi-desync-fooling",
+    "--dpi-desync-ttl",
+    "--dpi-desync-ttl6",
+    "--dpi-desync-autottl",
+    "--dpi-desync-autottl6",
+    "--dpi-desync-badseq-increment",
+    "--dpi-desync-badseq-ack-increment",
+    "--dpi-desync-any-protocol",
+    "--dpi-desync-cutoff",
+    "--dpi-desync-start",
+    "--dpi-desync-fake-tls-mod",
+    "--dpi-desync-fake-http-mod",
+    "--dpi-desync-fake-quic-mod",
+    "--dpi-desync-hostfakesplit-mod",
+    "--dpi-desync-hostfakesplit-midhost",
+    "--dpi-desync-fakedsplit-mod",
+    "--dpi-desync-udplen-increment",
+    "--wssize",
+    "--wssize-cutoff",
+    "--hostpad",
+    "--hostspell",
+    "--orig-ttl",
+    "--orig-ttl6",
+    "--orig-autottl",
+    "--orig-autottl6",
+    "--orig-mod-start",
+    "--orig-mod-cutoff",
+];
+
+/// Özel DPI motor seçeneklerini sıkı beyaz liste ve değer doğrulamasıyla ayrıştırır (O08).
+pub fn validate_custom_dpi_args(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for token in raw.split_whitespace() {
+        ensure!(
+            out.len() < 16,
+            "Özel DPI seçenekleri en fazla 16 parametre içerebilir"
+        );
+        ensure!(
+            token.len() <= 96 && !token.chars().any(char::is_control),
+            "Özel DPI seçeneği geçersiz veya çok uzun: {token}"
+        );
+        ensure!(
+            token.starts_with("--"),
+            "Özel DPI seçeneklerinde kısa bayraklara izin verilmiyor: {token}"
+        );
+        if let Some((key, val)) = token.split_once('=') {
+            let key_lower = key.to_ascii_lowercase();
+            ensure!(
+                ALLOWED_NFQWS_KV_FLAGS.contains(&key_lower.as_str()),
+                "Desteklenmeyen veya yönetilen DPI seçeneğine izin verilmiyor: {key}"
+            );
+            ensure!(
+                !val.is_empty()
+                    && val.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b',' | b':' | b'-' | b'_' | b'.' | b'+' | b'=')
+                    }),
+                "Özel DPI seçeneği değeri geçersiz: {token}"
+            );
+            // Sayısal aralık kontrolleri
+            if matches!(
+                key_lower.as_str(),
+                "--dpi-desync-repeats"
+                    | "--dpi-desync-ttl"
+                    | "--dpi-desync-ttl6"
+                    | "--orig-ttl"
+                    | "--orig-ttl6"
+            ) {
+                let n: u32 = val
+                    .parse()
+                    .with_context(|| format!("{key} sayısal bir değer olmalı"))?;
+                let max = if key_lower.ends_with("repeats") {
+                    20
+                } else {
+                    255
+                };
+                ensure!(
+                    (1..=max).contains(&n),
+                    "{key} değeri 1..={max} aralığında olmalı"
+                );
+            }
+            out.push(format!("{key_lower}={val}"));
+        } else {
+            let key_lower = token.to_ascii_lowercase();
+            ensure!(
+                ALLOWED_NFQWS_BOOL_FLAGS.contains(&key_lower.as_str()),
+                "Desteklenmeyen veya yönetilen DPI seçeneğine izin verilmiyor: {token}"
+            );
+            out.push(key_lower);
+        }
+    }
+    Ok(out)
+}
+
+pub fn nfqws_command_args(
+    config: &EngineConfig<'_>,
+    list: Option<&str>,
+    ipset: Option<&str>,
+) -> Result<Vec<String>> {
+    let custom = validate_custom_dpi_args(config.custom_dpi_args)?;
     let mut args = vec![
         format!("--qnum={}", config.scope.queue()),
         "--user=spodpi".into(),
+    ];
+
+    // Yalnız IP seçili bölünmüş modda ASLA filtresiz TCP veya QUIC profili üretme (Y01)!
+    let ip_only_split = !config.unfiltered && list.is_none() && ipset.is_some();
+    if ip_only_split {
+        let ipset_path = ipset.expect("checked");
+        args.extend([
+            format!("--filter-tcp={TCP_PORTS_NFQWS}"),
+            format!("--dpi-desync-fwmark={DESYNC_MARK:#x}"),
+        ]);
+        args.extend(
+            nfqws_method_args(config)
+                .iter()
+                .map(|value| (*value).to_owned()),
+        );
+        args.extend(custom);
+        args.push(format!("--ipset={ipset_path}"));
+        return Ok(args);
+    }
+
+    args.extend([
         format!("--filter-tcp={TCP_PORTS_NFQWS}"),
         "--filter-l7=http,tls".into(),
         format!("--dpi-desync-fwmark={DESYNC_MARK:#x}"),
-    ];
+    ]);
     args.extend(
         nfqws_method_args(config)
             .iter()
             .map(|value| (*value).to_owned()),
     );
+    args.extend(custom.iter().cloned());
     if let Some(list) = list {
         args.push(format!("--hostlist={list}"));
     }
@@ -749,16 +939,90 @@ pub fn nfqws_command_args(config: &EngineConfig<'_>, list: Option<&str>) -> Vec<
             format!("--dpi-desync-fwmark={DESYNC_MARK:#x}"),
         ]);
     }
-    args
+    if let Some(ipset_path) = ipset {
+        args.extend([
+            "--new".into(),
+            format!("--filter-tcp={TCP_PORTS_NFQWS}"),
+            format!("--dpi-desync-fwmark={DESYNC_MARK:#x}"),
+        ]);
+        args.extend(
+            nfqws_method_args(config)
+                .iter()
+                .map(|value| (*value).to_owned()),
+        );
+        args.extend(custom);
+        args.push(format!("--ipset={ipset_path}"));
+    }
+    Ok(args)
+}
+
+fn private_lists_dir(base_runtime: &Path, account: (u32, u32)) -> Result<PathBuf> {
+    let dir = base_runtime.join(LISTS_SUBDIR);
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+    if unsafe { libc::geteuid() } == 0 {
+        use std::ffi::CString;
+        if let Ok(c_dir) = CString::new(dir.as_os_str().as_encoded_bytes()) {
+            let _ = unsafe { libc::chown(c_dir.as_ptr(), 0, account.1) };
+        }
+    }
+    Ok(dir)
+}
+
+fn write_private_engine_file(
+    base_runtime: &Path,
+    filename: &str,
+    contents: &[u8],
+    account: (u32, u32),
+) -> Result<PathBuf> {
+    let dir = private_lists_dir(base_runtime, account)?;
+    let path = dir.join(filename);
+    // 0640 + root:spodpi_gid -> diğer yerel kullanıcılar seçili alan/IP listelerini okuyamaz (Y17).
+    process::atomic_write(&path, contents, 0o640)?;
+    if unsafe { libc::geteuid() } == 0 {
+        use std::ffi::CString;
+        if let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) {
+            let _ = unsafe { libc::chown(c_path.as_ptr(), 0, account.1) };
+        }
+    }
+    Ok(path)
 }
 
 fn hostlist(config: &EngineConfig<'_>) -> Result<Option<String>> {
-    if config.unfiltered {
+    if config.unfiltered || (config.domains.is_empty() && !config.ipset.is_empty()) {
         Ok(None)
     } else {
         ensure!(!config.domains.is_empty(), "Boş alan adı listesi");
         write_hostlist(config).map(Some)
     }
+}
+
+fn ipset_file(config: &EngineConfig<'_>) -> Result<Option<String>> {
+    if config.unfiltered || config.ipset.is_empty() {
+        return Ok(None);
+    }
+    let mut content = String::new();
+    for entry in config.ipset {
+        let trimmed = entry.trim();
+        let valid =
+            trimmed.parse::<std::net::IpAddr>().is_ok() || trimmed.parse::<ipnet::IpNet>().is_ok();
+        if valid {
+            content.push_str(trimmed);
+            content.push('\n');
+        }
+    }
+    if content.is_empty() {
+        return Ok(None);
+    }
+    let path = write_private_engine_file(
+        Path::new(RUNTIME),
+        &format!("ipset-{}", config.scope.list()),
+        content.as_bytes(),
+        config.account,
+    )?;
+    Ok(Some(
+        path.to_str().context("ipset yolu UTF-8 değil")?.to_owned(),
+    ))
 }
 
 fn remove_hostlist(path: Option<&str>) {
@@ -768,13 +1032,17 @@ fn remove_hostlist(path: Option<&str>) {
 }
 
 pub fn write_hostlist(config: &EngineConfig<'_>) -> Result<String> {
-    let path = Path::new(RUNTIME).join(config.scope.list());
     let mut contents = String::new();
     for domain in config.domains {
         contents.push_str(domain.as_str());
         contents.push('\n');
     }
-    process::atomic_write(&path, contents.as_bytes(), 0o644)?;
+    let path = write_private_engine_file(
+        Path::new(RUNTIME),
+        config.scope.list(),
+        contents.as_bytes(),
+        config.account,
+    )?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -872,21 +1140,27 @@ pub async fn remove_table(table: &str) -> Result<()> {
 pub async fn cleanup() -> Result<()> {
     let probe = remove_table(PROBE_TABLE).await;
     let host = remove_table(HOST_TABLE).await;
+    for dir in [Path::new(RUNTIME), &Path::new(RUNTIME).join(LISTS_SUBDIR)] {
+        for name in ["hosts", "probe-hosts", "ipset-hosts", "ipset-probe-hosts"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
     probe.and(host)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Backlog, Duration, Engine, EngineConfig, EngineStatus, Instant, Scope, nfqws_command_args,
-        parse_sample,
+        ActiveEngines, Backlog, Duration, Engine, EngineConfig, EngineStatus, Instant, Scope,
+        nfqws_command_args, parse_sample, validate_custom_dpi_args, write_private_engine_file,
     };
+    use crate::network::{HOST_SYN_MARK, PROBE_SYN_MARK};
     use crate::strategy::Score;
     use spodpi_core::{
-        config::{DpiMethod, QuicMode, Strategy},
+        config::{DpiMethod, DpiPlan, QuicMode, Strategy},
         domain::Domain,
     };
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
     #[test]
     fn queue_with_stalled_verdicts_expires_but_idle_queue_stays_healthy() {
@@ -907,15 +1181,19 @@ mod tests {
             let args = nfqws_command_args(
                 &EngineConfig {
                     domains: &domains,
+                    ipset: &[],
                     strategy: Strategy::Split,
                     dpi_method: Some(method),
+                    custom_dpi_args: "",
                     quic_mode: QuicMode::Desync,
                     scope: Scope::Host,
                     account: (1000, 1000),
                     unfiltered: true,
                 },
                 None,
-            );
+                None,
+            )
+            .unwrap();
             assert!(args.iter().any(|arg| arg.starts_with("--dpi-desync=")));
             assert!(args.iter().any(|arg| arg == "--filter-udp=443"));
             assert!(
@@ -927,29 +1205,129 @@ mod tests {
     }
 
     #[test]
-    fn split_block_tags_selected_quic_and_scopes_syn_ack_to_each_queue() {
-        let domains = BTreeSet::from(["selected.example".parse().unwrap()]);
-        let mut config = EngineConfig {
-            domains: &domains,
+    fn split_ip_only_emits_only_ipset_profile_without_unfiltered_tcp_or_quic() {
+        let empty_domains = BTreeSet::new();
+        let ipset = ["162.159.128.0/24".to_owned()];
+        let config = EngineConfig {
+            domains: &empty_domains,
+            ipset: &ipset,
             strategy: Strategy::Split,
-            dpi_method: Some(DpiMethod::WssizeMultidisorder),
+            dpi_method: Some(DpiMethod::MultisplitSni),
+            custom_dpi_args: "",
             quic_mode: QuicMode::Block,
             scope: Scope::Host,
             account: (1000, 1000),
             unfiltered: false,
         };
-        let args = nfqws_command_args(&config, Some("/hosts"));
+        let args =
+            nfqws_command_args(&config, None, Some("/run/spodpi/lists/ipset-hosts")).unwrap();
+        assert!(
+            args.iter()
+                .any(|a| a == "--ipset=/run/spodpi/lists/ipset-hosts")
+        );
+        assert!(!args.iter().any(|a| a == "--new"));
+        assert!(!args.iter().any(|a| a == "--filter-udp=443"));
+        assert!(!args.iter().any(|a| a == "--filter-l7=quic"));
+
+        let rules = super::native_rules(&config);
+        assert!(!rules.contains("quic_verdict"));
+    }
+
+    #[test]
+    fn split_block_tags_selected_quic_and_scopes_syn_ack_with_disjoint_probe_mark() {
+        let domains = BTreeSet::from(["selected.example".parse().unwrap()]);
+        let mut config = EngineConfig {
+            domains: &domains,
+            ipset: &[],
+            strategy: Strategy::Split,
+            dpi_method: Some(DpiMethod::WssizeMultidisorder),
+            custom_dpi_args: "",
+            quic_mode: QuicMode::Block,
+            scope: Scope::Host,
+            account: (1000, 1000),
+            unfiltered: false,
+        };
+        let args = nfqws_command_args(&config, Some("/hosts"), None).unwrap();
         let quic = args.split(|arg| arg == "--new").nth(1).unwrap();
         assert!(quic.iter().any(|arg| arg == "--orig-ttl=1"));
         assert!(quic.iter().any(|arg| arg == "--hostlist=/hosts"));
         assert!(!quic.iter().any(|arg| arg == "--dpi-desync=fake"));
         let host = super::native_rules(&config);
         assert!(host.contains("ip6 hoplimit 1 drop"));
-        assert!(host.contains("ct mark & 0x400000 != 0"));
+        assert!(host.contains(&format!("ct mark & {HOST_SYN_MARK:#x} != 0")));
         config.scope = Scope::Probe;
         let probe = super::native_rules(&config);
-        assert!(probe.contains("ct mark & 0x800000 != 0"));
+        assert!(probe.contains(&format!("ct mark & {PROBE_SYN_MARK:#x} != 0")));
+        assert!(!probe.contains("ct mark & 0x800000 != 0"));
         assert!(!probe.contains("quic_verdict"));
+    }
+
+    #[test]
+    fn custom_dpi_args_allowlist_accepts_safe_flags_and_rejects_managed_or_unknown() {
+        let ok = validate_custom_dpi_args(
+            "--dpi-desync=fake,multisplit --dpi-desync-ttl=4 --hostcase --wssize=1:6",
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 4);
+
+        for bad in [
+            "--new --dpi-desync=fake",
+            "--dpi-desync-fwmark=0x1",
+            "--filter-tcp=80",
+            "--hostlist=/etc/passwd",
+            "--ipset=/tmp/a",
+            "-q 1",
+            "-u root",
+            "--lua-init=/tmp/x.lua",
+            "--dpi-desync-ttl=0",
+            "--dpi-desync-repeats=999",
+            "--unknown-flag=1",
+        ] {
+            assert!(
+                validate_custom_dpi_args(bad).is_err(),
+                "expected rejection for: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_only_plan_starts_no_dpi_engine_and_reports_dpi_inactive() {
+        assert!(ActiveEngines::preflight(DpiPlan::TunnelOnly).is_ok());
+        let empty = BTreeSet::new();
+        let mut active = ActiveEngines::start(
+            DpiPlan::TunnelOnly,
+            EngineConfig {
+                domains: &empty,
+                ipset: &[],
+                strategy: Strategy::Split,
+                dpi_method: None,
+                custom_dpi_args: "",
+                quic_mode: QuicMode::Block,
+                scope: Scope::Host,
+                account: (1000, 1000),
+                unfiltered: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!active.dpi_active());
+        assert!(active.status().unwrap().running);
+        active.stop().await.unwrap();
+    }
+
+    #[test]
+    fn private_hostlist_dir_and_files_block_other_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path =
+            write_private_engine_file(tmp.path(), "hosts", b"example.com\n", (1000, 1000)).unwrap();
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode & 0o007, 0, "dir must not be world-accessible");
+        assert_eq!(file_mode & 0o007, 0, "file must not be world-readable");
     }
 
     struct MockEngine {
@@ -982,10 +1360,10 @@ mod tests {
 
         async fn test(
             &mut self,
-            domains: &[Domain],
+            targets: &[String],
             _account: (u32, u32),
         ) -> anyhow::Result<Score> {
-            anyhow::ensure!(self.running && !domains.is_empty(), "test engine inactive");
+            anyhow::ensure!(self.running && !targets.is_empty(), "test engine inactive");
             self.events.push("test");
             Ok(Score::default())
         }
@@ -997,8 +1375,10 @@ mod tests {
         let domains = BTreeSet::from([domain.clone()]);
         let mut engine = MockEngine::start(EngineConfig {
             domains: &domains,
+            ipset: &[],
             strategy: Strategy::Split,
             dpi_method: None,
+            custom_dpi_args: "",
             quic_mode: QuicMode::Block,
             scope: Scope::Probe,
             account: (1000, 1000),
@@ -1008,12 +1388,17 @@ mod tests {
         .unwrap();
         assert!(engine.status().unwrap().running);
         engine
-            .test(std::slice::from_ref(&domain), (1000, 1000))
+            .test(&[domain.as_str().to_owned()], (1000, 1000))
             .await
             .unwrap();
         engine.stop().await.unwrap();
         assert!(!engine.status().unwrap().running);
-        assert!(engine.test(&[domain], (1000, 1000)).await.is_err());
+        assert!(
+            engine
+                .test(&[domain.as_str().to_owned()], (1000, 1000))
+                .await
+                .is_err()
+        );
         assert_eq!(engine.events, ["start", "status", "test", "stop", "status"]);
     }
 }

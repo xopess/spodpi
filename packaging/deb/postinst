@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 if [ "${1:-}" = configure ]; then
+    install -d -m 0755 /etc/spodpi /usr/lib/spodpi/engines
     systemd-sysusers /usr/lib/sysusers.d/spodpi.conf
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/spodpi.conf || true
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         if ! systemctl reload dbus.service; then

@@ -19,6 +19,7 @@ NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=strict
+ReadWritePaths=/etc/spodpi /usr/lib/spodpi/engines
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes

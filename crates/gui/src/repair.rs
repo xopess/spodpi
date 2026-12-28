@@ -7,9 +7,18 @@ use tokio::process::Command;
 
 use crate::backend::Backend;
 
-const DAEMON_BIN: &str = "/usr/lib/spodpi/spodpi-daemon";
-const DAEMON_UNIT_FILE: &str = "/usr/lib/systemd/system/spodpi-daemon.service";
-const DBUS_SERVICE_FILE: &str = "/usr/share/dbus-1/system-services/io.github.spodpi.Spodpi.service";
+const DAEMON_BIN: &str = match option_env!("SPODPI_DAEMON_BIN") {
+    Some(path) => path,
+    None => "/usr/lib/spodpi/spodpi-daemon",
+};
+const DAEMON_UNIT_FILE: &str = match option_env!("SPODPI_DAEMON_UNIT_FILE") {
+    Some(path) => path,
+    None => "/usr/lib/systemd/system/spodpi-daemon.service",
+};
+const DBUS_SERVICE_FILE: &str = match option_env!("SPODPI_DBUS_SERVICE_FILE") {
+    Some(path) => path,
+    None => "/usr/share/dbus-1/system-services/io.github.spodpi.Spodpi.service",
+};
 const BOOT_PROFILE_FILE: &str = "/var/lib/spodpi/boot-profile.json";
 
 #[derive(Debug, Clone)]
@@ -65,6 +74,103 @@ impl UnitStatus {
     }
 }
 
+fn evaluate_diagnose_report(
+    daemon_bin_path: &str,
+    daemon_bin_exists: bool,
+    missing_libs: &[String],
+    dbus_unit: &UnitStatus,
+    daemon_unit: &UnitStatus,
+    boot_unit: &UnitStatus,
+    dbus_reachable: bool,
+) -> RepairReport {
+    let mut details = Vec::new();
+    let mut healthy = true;
+
+    if !daemon_bin_exists {
+        details.push(format!("✗ Servis dosyası eksik: {daemon_bin_path}"));
+        healthy = false;
+    } else {
+        details.push("✓ spodpi-daemon ikili dosyası mevcut.".to_string());
+        if !missing_libs.is_empty() {
+            details.push(format!(
+                "✗ Eksik paylaşılan kitaplık(lar): {}",
+                missing_libs.join(", ")
+            ));
+            healthy = false;
+        }
+    }
+
+    details.push(format!(
+        "{} dbus.service: {}",
+        if dbus_unit.is_active() { "✓" } else { "✗" },
+        dbus_unit.describe()
+    ));
+    details.push(format!(
+        "{} spodpi-daemon.service: {}",
+        if daemon_unit.is_active() {
+            "✓"
+        } else {
+            "✗"
+        },
+        daemon_unit.describe()
+    ));
+    details.push(format!(
+        "{} spodpi-boot.service: {}",
+        if !boot_unit.is_failed() { "✓" } else { "✗" },
+        boot_unit.describe()
+    ));
+    details.push(if dbus_reachable {
+        "✓ D-Bus üzerinden sistem servisine erişiliyor.".to_string()
+    } else {
+        "✗ D-Bus üzerinden sistem servisine erişilemiyor.".to_string()
+    });
+
+    if !dbus_unit.is_active()
+        || !daemon_unit.is_active()
+        || boot_unit.is_failed()
+        || !dbus_reachable
+    {
+        healthy = false;
+    }
+
+    let summary = if healthy {
+        "Sistem servisleri sağlıklı görünüyor.".to_string()
+    } else {
+        "Bazı servis kontrollerinde sorun tespit edildi.".to_string()
+    };
+    RepairReport {
+        healthy,
+        summary,
+        details,
+    }
+}
+
+pub async fn diagnose() -> RepairReport {
+    let daemon_bin_exists = Path::new(DAEMON_BIN).is_file();
+    let missing_libs = if daemon_bin_exists {
+        check_missing_shared_libs(DAEMON_BIN).await
+    } else {
+        Vec::new()
+    };
+
+    let dbus_unit = query_unit("dbus.service").await;
+    let daemon_unit = query_unit("spodpi-daemon.service").await;
+    let boot_unit = query_unit("spodpi-boot.service").await;
+
+    let backend = Backend::default();
+    let dbus_reachable = backend.call::<_, String>("Status", &()).await.is_ok();
+
+    evaluate_diagnose_report(
+        DAEMON_BIN,
+        daemon_bin_exists,
+        &missing_libs,
+        &dbus_unit,
+        &daemon_unit,
+        &boot_unit,
+        dbus_reachable,
+    )
+}
+
 pub async fn diagnose_and_repair(backend: Arc<Backend>) -> Result<RepairReport> {
     let mut details = Vec::new();
     let mut fatal_install_issue = false;
@@ -114,7 +220,11 @@ pub async fn diagnose_and_repair(backend: Arc<Backend>) -> Result<RepairReport> 
     ));
     details.push(format!(
         "{} spodpi-daemon.service: {}",
-        if daemon_unit.is_active() { "✓" } else { "✗" },
+        if daemon_unit.is_active() {
+            "✓"
+        } else {
+            "✗"
+        },
         daemon_unit.describe()
     ));
     if boot_configured || boot_unit.is_failed() {
@@ -340,5 +450,50 @@ Result=start-limit-hit
 \tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f6482e00000)
 ";
         assert_eq!(parse_missing_libs(sample), vec!["libcrypto-awslc.so.1"]);
+    }
+
+    #[test]
+    fn diagnose_marks_unhealthy_when_dbus_unit_inactive_or_unreachable() {
+        let active = UnitStatus {
+            load_state: "loaded".into(),
+            active_state: "active".into(),
+            sub_state: "running".into(),
+            result: "success".into(),
+        };
+        let inactive = UnitStatus {
+            load_state: "loaded".into(),
+            active_state: "inactive".into(),
+            sub_state: "dead".into(),
+            result: "success".into(),
+        };
+        let ok_report =
+            evaluate_diagnose_report(DAEMON_BIN, true, &[], &active, &active, &inactive, true);
+        assert!(ok_report.healthy);
+
+        // Inactive dbus.service must mark diagnose unhealthy (O23)
+        let bad_dbus_unit =
+            evaluate_diagnose_report(DAEMON_BIN, true, &[], &inactive, &active, &inactive, true);
+        assert!(!bad_dbus_unit.healthy);
+
+        // Unreachable D-Bus endpoint must mark diagnose unhealthy (O23)
+        let bad_dbus_ipc =
+            evaluate_diagnose_report(DAEMON_BIN, true, &[], &active, &active, &inactive, false);
+        assert!(!bad_dbus_ipc.healthy);
+
+        // Inactive daemon unit must mark diagnose unhealthy
+        let bad_daemon =
+            evaluate_diagnose_report(DAEMON_BIN, true, &[], &active, &inactive, &inactive, true);
+        assert!(!bad_daemon.healthy);
+
+        // Failed boot unit must mark diagnose unhealthy
+        let failed_boot = UnitStatus {
+            load_state: "loaded".into(),
+            active_state: "failed".into(),
+            sub_state: "failed".into(),
+            result: "exit-code".into(),
+        };
+        let bad_boot =
+            evaluate_diagnose_report(DAEMON_BIN, true, &[], &active, &active, &failed_boot, true);
+        assert!(!bad_boot.healthy);
     }
 }

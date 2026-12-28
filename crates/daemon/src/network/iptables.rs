@@ -223,8 +223,9 @@ impl Engine for Isolated {
         let mut proxy_command = command(&setpriv)?;
         let mut nfqws_command = command(&nfqws)?;
         let list = write_hostlist(&config)?;
+        let nfqws_args = nfqws_command_args(&config, Some(&list), None)?;
         let mut nfqws = nfqws_command
-            .args(nfqws_command_args(&config, Some(&list)))
+            .args(nfqws_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -347,7 +348,8 @@ async fn forward(listener: TcpListener, endpoint: SocketAddrV4) {
 }
 
 pub async fn cleanup() -> Result<()> {
-    if !configured()? || !Path::new(PATH).exists() {
+    // /etc/spodpi/iptables.toml silinmiş olsa bile sahipli ağ ad alanı zincirlerini temizle (O03).
+    if !Path::new(PATH).exists() {
         return Ok(());
     }
     verify_namespace()?;

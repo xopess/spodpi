@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "idna",
  "proptest",
@@ -2072,10 +2072,11 @@ dependencies = [
 
 [[package]]
 name = "spodpi-daemon"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64",
+ "futures-util",
  "hex",
  "hickory-resolver",
  "ipnet",
@@ -2099,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-gui"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "fluent-bundle",
@@ -2109,6 +2110,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "spodpi-core",
  "spodpi-updater",
  "tempfile",
@@ -2121,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "spodpi-updater"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",

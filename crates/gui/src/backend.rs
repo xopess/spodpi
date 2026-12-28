@@ -61,7 +61,12 @@ impl Backend {
                     }
                     drop(cached);
                     // After an ambiguous disconnect only replay read-only RPCs.
-                    if gone || matches!(method, "Status" | "Catalog" | "Engines" | "Logs") {
+                    if gone
+                        || matches!(
+                            method,
+                            "Status" | "Catalog" | "Engines" | "Logs" | "DnsQueryLog"
+                        )
+                    {
                         return Ok(self.proxy().await?.call(method, body).await?);
                     }
                 }

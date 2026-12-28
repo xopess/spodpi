@@ -14,6 +14,54 @@ pub struct AppManifest {
     pub sha256: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineManifest {
+    pub schema: u32,
+    pub engine: String,
+    pub version: String,
+    pub architecture: String,
+    pub sha256: String,
+}
+
+impl EngineManifest {
+    pub fn verify(
+        key: &VerifyingKey,
+        manifest: &[u8],
+        signature: &[u8],
+        expected_engine: &str,
+        expected_arch: &str,
+    ) -> Result<Self> {
+        ensure!(manifest.len() <= 16_384, "Motor manifesti çok büyük");
+        verify_signature(key, manifest, signature)?;
+        let manifest: Self = serde_json::from_slice(manifest)?;
+        ensure!(manifest.schema == 1, "Desteklenmeyen motor manifest şeması");
+        ensure!(
+            manifest.engine == expected_engine,
+            "Motor manifesti istenen motorla uyuşmuyor"
+        );
+        ensure!(
+            manifest.architecture == expected_arch,
+            "Motor manifesti sistem mimarisiyle uyuşmuyor"
+        );
+        ensure!(
+            !manifest.version.trim().is_empty() && manifest.version.len() <= 64,
+            "Motor manifest sürümü geçersiz"
+        );
+        decode::<32>(&manifest.sha256)?;
+        Ok(manifest)
+    }
+
+    pub fn verify_payload(&self, digest: sha2::digest::Output<Sha256>) -> Result<()> {
+        let expected = decode::<32>(&self.sha256)?;
+        ensure!(
+            expected.as_slice() == digest.as_slice(),
+            "Motor ikilisi SHA-256 doğrulaması başarısız"
+        );
+        Ok(())
+    }
+}
+
 pub fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
     hex::decode(value.trim())?
         .try_into()

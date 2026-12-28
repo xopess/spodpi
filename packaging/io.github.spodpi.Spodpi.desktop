@@ -8,3 +8,20 @@ Terminal=false
 Categories=Network;
 Keywords=DPI;DNS;Discord;Ağ;Network;
 StartupNotify=true
+Actions=connect;disconnect;hybrid;dpi;
+
+[Desktop Action connect]
+Name=Bağlan
+Exec=spodpi-gui up
+
+[Desktop Action disconnect]
+Name=Bağlantıyı Kes
+Exec=spodpi-gui down
+
+[Desktop Action hybrid]
+Name=Hibrit Mod
+Exec=spodpi-gui mode hybrid
+
+[Desktop Action dpi]
+Name=DPI Aşımı
+Exec=spodpi-gui mode dpi

@@ -16,6 +16,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
+sha2.workspace = true
 tempfile = "3.27"
 tokio.workspace = true
 toml.workspace = true
@@ -34,12 +35,14 @@ maintainer-scripts = "../../packaging/deb"
 license-file = "../../LICENSE"
 assets = [
     ["target/release/spodpi-gui", "usr/bin/", "755"],
+    { dest = "usr/bin/spodpi", link_name = "spodpi-gui" },
     ["target/release/spodpi-daemon", "usr/lib/spodpi/spodpi-daemon", "755"],
     ["../../packaging/systemd/spodpi-daemon.service", "usr/lib/systemd/system/", "644"],
     ["../../packaging/systemd/spodpi-boot.service", "usr/lib/systemd/system/", "644"],
     { dest = "usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service", link_name = "../spodpi-boot.service" },
     ["../../packaging/systemd/60-spodpi-wireguard.conf", "usr/lib/sysctl.d/", "644"],
     ["../../packaging/systemd/spodpi.conf", "usr/lib/sysusers.d/", "644"],
+    ["../../packaging/systemd/spodpi-tmpfiles.conf", "usr/lib/tmpfiles.d/spodpi.conf", "644"],
     ["../../packaging/dbus/io.github.spodpi.Spodpi.conf", "usr/share/dbus-1/system.d/", "644"],
     ["../../packaging/dbus/io.github.spodpi.Spodpi.service", "usr/share/dbus-1/system-services/", "644"],
     ["../../packaging/polkit/io.github.spodpi.Spodpi.policy", "usr/share/polkit-1/actions/", "644"],

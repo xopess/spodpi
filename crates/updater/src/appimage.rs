@@ -25,10 +25,10 @@ pub fn current() -> Option<PathBuf> {
 }
 
 pub fn distribution_package() -> bool {
-    std::env::current_exe().is_ok_and(|path| {
-        path.parent() == Some(Path::new("/usr/bin"))
-            && Path::new("/usr/share/doc/spodpi/copyright").is_file()
-    })
+    matches!(
+        crate::system::detect_install_kind(),
+        crate::system::InstallKind::PackageManaged(_)
+    )
 }
 
 struct Target {

@@ -2,7 +2,7 @@
 
 Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünmüş yönlendirme sunan, Türkçe arayüzlü bir uygulamadır. GTK4/libadwaita arayüzü normal kullanıcı yetkisiyle çalışır. Ağ kurallarını ayrı bir systemd servisi yönetir ve yönetici onayı gereken işlemlerde polkit kullanır. Spodpi telemetri göndermez.
 
-**Güncel kararlı sürüm 1.0.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v1.0.0) · [Sorun giderme](#sorun-giderme)
+**Güncel kararlı sürüm 2.0.0** · [Paketleri indir](https://github.com/xopess/spodpi/releases/tag/v2.0.0) · [Sorun giderme](#sorun-giderme)
 
 ## Özellikler
 
@@ -20,23 +20,23 @@ Spodpi, Linux masaüstünde seçili servisler için DPI stratejileri ve bölünm
 
 Yayımlanan paketler **Linux x86_64** ve **glibc 2.39 veya üzeri** içindir. Spodpi systemd, D-Bus, polkit ve bir grafik kimlik doğrulama ajanı kullanır. Arayüz için GTK4 ve libadwaita, Zapret için nftables gerekir. Şifreli DNS için systemd-resolved, WireGuard için wireguard-tools gerekir.
 
-[1.0.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v1.0.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
+[2.0.0 yayınındaki](https://github.com/xopess/spodpi/releases/tag/v2.0.0) uygun paketi indirin. Ardından [bir motor kurun](#motor-kurulumu).
 
 ### Debian ve Ubuntu
 
 ```sh
-sudo apt install ./spodpi_1.0.0-1_amd64.deb
+sudo apt install ./spodpi_2.0.0-1_amd64.deb
 ```
 
 Paket arayüzü, daemon’u ve masaüstü girdisini kurar. Uygulama menüsünde **Spodpi** diye arayın. Daha eski glibc kullanan dağıtımlarda paketi hedef dağıtımda yeniden derleyin.
 
 ### Arch Linux, CachyOS ve diğer Arch tabanlı dağıtımlar
 
-1.0.0 sürümünü Arch Linux, CachyOS ve EndeavourOS üzerinde kaynaktan kurmak için:
+2.0.0 sürümünü Arch Linux, CachyOS ve EndeavourOS üzerinde kaynaktan kurmak için:
 
 ```sh
 sudo pacman -Syu --needed base-devel git rust cmake gtk4 libadwaita iproute2 nftables polkit
-git clone --branch v1.0.0 https://github.com/xopess/spodpi.git
+git clone --branch v2.0.0 https://github.com/xopess/spodpi.git
 cd spodpi
 cargo build --locked --release --workspace
 sudo sh packaging/install.sh install
@@ -59,12 +59,12 @@ Uygulama menüsünden **Spodpi**’yi açın. D-Bus servisi gerektiğinde başla
 
 ### AppImage ve ayrı daemon
 
-Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-1.0.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
+Aynı yayından `Spodpi-x86_64.AppImage` ve `spodpi-daemon-2.0.0-linux-x86_64.tar.gz` dosyalarını indirin. Daemon arşivini bir kez kurun.
 
 ```sh
-tar -xzf spodpi-daemon-1.0.0-linux-x86_64.tar.gz
+tar -xzf spodpi-daemon-2.0.0-linux-x86_64.tar.gz
 (
-  cd spodpi-daemon-1.0.0-linux-x86_64
+  cd spodpi-daemon-2.0.0-linux-x86_64
   sudo env SPODPI_RELEASE_DIR="$PWD/bin" sh packaging/install.sh daemon
 )
 chmod +x Spodpi-x86_64.AppImage
@@ -84,7 +84,7 @@ FUSE kullanılamıyorsa `APPIMAGE_EXTRACT_AND_RUN=1 ./Spodpi-x86_64.AppImage` il
 Rust 1.100.1 ile doğrulandı. Dağıtımınızın çalışma zamanı bağımlılıklarını da yükleyin.
 
 ```sh
-git clone --branch v1.0.0 https://github.com/xopess/spodpi.git
+git clone --branch v2.0.0 https://github.com/xopess/spodpi.git
 cd spodpi
 cargo build --locked --release --workspace
 sudo sh packaging/install.sh install
@@ -102,7 +102,7 @@ Daemon her motor başlangıcında dosyanın sahipliğini ve SHA-256 özetini den
 
 ## Kullanım
 
-1. **Bölünmüş tünelleme** ekranında servisleri, kendi alan adlarınızı ve uygulamaları tek yerde seçin. Anahtar varsayılan olarak açıktır. Servisler ve alan adları için doğrulanmış Zapret, uygulamalar için doğrulanmış ByeDPI gerekir. İki seçim türünü birlikte kullanıyorsanız iki motoru da kurun. Boş bir seçimde DPI atlatma uygulanmaz. Anahtar kapalıyken Zapret sistem genelindeki TCP 80/443 HTTP/TLS bağlantılarına uygulanır. Şifreli DNS ve WireGuard seçili alanları kullanmaya devam eder.
+1. **Bölünmüş tünelleme** ekranında servisleri, kendi alan adlarınızı, IP/CIDR hedeflerinizi ve uygulamaları tek yerde seçin. Anahtar varsayılan olarak açıktır (**Bölünmüş Tünel**): servisler ve alan adları için doğrulanmış Zapret, uygulamalar için doğrulanmış ByeDPI gerekir; şifreli DNS ve VPN seçili hedeflerle sınırlı kalır. Boş bir seçimde DPI atlatma uygulanmaz. Anahtar kapalıyken (**Tüm Sistem**): tek başına DPI modunda Zapret sistem genelindeki TCP 80/443 HTTP/TLS bağlantılarına uygulanır; şifreli DNS etkinse tüm sistem DNS sorgularını, WireGuard veya OpenVPN etkinse tüm sistem trafiğini (varsa istisna/bypass alanları hariç) yönetir ve sistem VPN modunda gereksiz DPI motoru başlatılmaz. **Hibrit** modda seçili hibrit alanları VPN üzerinden, kalan seçili hedefler DPI üzerinden gider. Not: Şifreli DNS kapalıyken VPN yönlendirmesi yalnızca yapılandırılan alan adları ve `www.` alt alanlarının periyodik ön çözümlemesini kullanır (canlı DNS eşitlemesi yapılamaz); aynı CDN IP adresini paylaşan diğer siteler de IP tabanlı yönlendirme nedeniyle aynı rotayı paylaşabilir.
 2. **ISS profili ve strateji** ekranında sağlayıcınızı seçin. **Otomatik strateji bul**, servisler veya alan adları üzerinden HTTPS erişimini aday stratejiler arasında karşılaştırır.
 3. **Durum → Etkinleştir** ile profili başlatın ve gerekirse yönetici istemini onaylayın. Profil etkinken anahtarı değiştirdiğinizde yeni kapsam hemen uygulanır. Bölünmüş modda liste değişiklikleri için **Seçimleri uygula** düğmesini kullanın.
 4. **Bölünmüş tünelleme → Uygulamalar** bölümünde SOCKS5 destekleyen uygulamanın tam yolunu ve proxy argümanlarını girin, uygulamayı seçin ve buradan başlatın. Chromium tabanlı istemciler için örnek argüman `--proxy-server={proxy}`. `socks5h` URL’si kabul eden istemcilerde `{proxy_dns}` kullanılabilir. Önceden açık süreçler yeni argümanları görmezden gelebilir. Profil yeniden uygulanınca proxy adresi değişirse uygulamayı buradan yeniden başlatın.
@@ -185,7 +185,7 @@ Paketleme giriş noktaları `cargo deb -p spodpi-gui --no-build --locked` ve [Ap
    cd ../spodpi-aur
    makepkg --printsrcinfo > .SRCINFO
    git add PKGBUILD .SRCINFO pacman-managed-updates.patch
-   git commit -m "Add spodpi 1.0.0-1"
+   git commit -m "Add spodpi 2.0.0-1"
    git push -u origin master
    ```
 

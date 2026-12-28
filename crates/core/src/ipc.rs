@@ -20,6 +20,17 @@ pub enum DnsEnvironment {
 }
 
 impl DnsEnvironment {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Unknown => "Bilinmiyor",
+            Self::ResolvedStub => "systemd-resolved (yerel önbellek)",
+            Self::ResolvedNssOnly => "systemd-resolved (NSS)",
+            Self::ResolvedBypassed => "systemd-resolved devre dışı bırakılmış",
+            Self::NetworkManagerOnly => "NetworkManager",
+            Self::PlainResolvConf => "Doğrudan resolv.conf",
+        }
+    }
+
     pub fn detect(
         resolved: bool,
         network_manager: bool,
@@ -73,7 +84,16 @@ pub struct Status {
     pub activating: bool,
     #[serde(default)]
     pub traffic_mode: Option<TrafficMode>,
+    #[serde(default)]
     pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub http_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub singbox_active: bool,
+    #[serde(default)]
+    pub hybrid_vpn_active: bool,
+    #[serde(default)]
+    pub cgroup_active: bool,
     pub can_stop: bool,
     pub autostart: bool,
     #[serde(default)]
@@ -93,14 +113,56 @@ pub struct Status {
     #[serde(default)]
     pub wireguard_imported: bool,
     #[serde(default)]
+    pub wireguard_profiles: Vec<WireguardProfileInfo>,
+    #[serde(default)]
     pub openvpn_active: bool,
     #[serde(default)]
     pub openvpn_profile: Option<String>,
     #[serde(default)]
     pub openvpn_has_auth: bool,
     #[serde(default)]
+    pub openvpn_profiles: Vec<OpenvpnProfileInfo>,
+    #[serde(default)]
     pub connected_server: Option<String>,
+    #[serde(default)]
+    pub connected_since_unix: Option<u64>,
+    #[serde(default)]
+    pub kill_switch_active: bool,
+    #[serde(default)]
+    pub dpi_active: bool,
+    #[serde(default)]
+    pub lan_proxy_addresses: Vec<String>,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub blocked_dns_queries: u64,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WireguardProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenvpnProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub has_auth: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireguardConfigRequest {
+    pub name: String,
+    pub config: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -118,6 +180,15 @@ pub struct OpenvpnConfigRequest {
 pub struct LogEntry {
     pub time_unix: u64,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DnsQueryLogEntry {
+    pub time_unix: u64,
+    pub domain: String,
+    pub blocked: bool,
+    pub latency_ms: u32,
+    pub mode: String,
 }
 
 #[cfg(test)]

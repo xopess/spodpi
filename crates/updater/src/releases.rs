@@ -103,8 +103,12 @@ impl UpdateConfig {
                 if &version <= current || (channel == Channel::Stable && !version.pre.is_empty()) {
                     return None;
                 }
+                if !is_safe_tag(&release.tag_name) {
+                    return None;
+                }
                 Some(Release {
                     version,
+                    tag_name: release.tag_name,
                     notes: release.body.unwrap_or_default(),
                     assets: release.assets,
                     repository: self.repository.clone(),
@@ -152,6 +156,7 @@ impl UpdateConfig {
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: Version,
+    pub tag_name: String,
     pub notes: String,
     repository: String,
     assets: Vec<Asset>,
@@ -160,18 +165,28 @@ pub struct Release {
 impl Release {
     #[cfg(test)]
     pub(crate) fn local_fixture(version: Version, asset_names: &[&str]) -> Self {
+        Self::local_fixture_with_tag(version.clone(), format!("v{version}"), asset_names)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_fixture_with_tag(
+        version: Version,
+        tag_name: String,
+        asset_names: &[&str],
+    ) -> Self {
         let repository = "fixture/project";
         let assets = asset_names
             .iter()
             .map(|name| Asset {
                 name: (*name).to_owned(),
                 browser_download_url: format!(
-                    "https://github.com/{repository}/releases/download/v{version}/{name}"
+                    "https://github.com/{repository}/releases/download/{tag_name}/{name}"
                 ),
             })
             .collect();
         Self {
             version,
+            tag_name,
             assets,
             notes: String::new(),
             repository: repository.to_owned(),
@@ -206,10 +221,22 @@ impl Release {
     }
 
     pub fn release_url(&self) -> String {
-        format!(
-            "https://github.com/{}/releases/tag/v{}",
-            self.repository, self.version
-        )
+        let tag = if is_safe_tag(&self.tag_name) {
+            self.tag_name.as_str()
+        } else {
+            ""
+        };
+        if tag.is_empty() {
+            format!(
+                "https://github.com/{}/releases/tag/v{}",
+                self.repository, self.version
+            )
+        } else {
+            format!(
+                "https://github.com/{}/releases/tag/{}",
+                self.repository, tag
+            )
+        }
     }
 
     pub async fn checksums(
@@ -221,21 +248,18 @@ impl Release {
             self.repository == config.repository,
             "Güncelleme deposu değişti"
         );
-        let sums = fetch_asset(client, &self.repository, &self.assets, "SHA256SUMS", 65_536).await?;
-        let signature = fetch_asset(
-            client,
-            &self.repository,
-            &self.assets,
-            "SHA256SUMS.sig",
-            64,
-        )
-        .await?;
+        let sums =
+            fetch_asset(client, &self.repository, &self.assets, "SHA256SUMS", 65_536).await?;
+        let signature =
+            fetch_asset(client, &self.repository, &self.assets, "SHA256SUMS.sig", 64).await?;
         verify::verify_signature(&config.key()?, &sums, &signature)?;
         parse_checksums(&String::from_utf8(sums)?)
     }
 }
 
-pub(crate) fn parse_checksums(content: &str) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
+pub(crate) fn parse_checksums(
+    content: &str,
+) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
     let mut map = std::collections::BTreeMap::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -244,13 +268,40 @@ pub(crate) fn parse_checksums(content: &str) -> Result<std::collections::BTreeMa
         }
         let mut parts = trimmed.split_whitespace();
         let hex_digest = parts.next().context("SHA256SUMS satırı geçersiz")?;
-        let filename = parts.next().context("SHA256SUMS dosya adı eksik")?;
-        let filename = filename.trim_start_matches('*');
+        let raw_filename = parts.next().context("SHA256SUMS dosya adı eksik")?;
+        ensure!(
+            parts.next().is_none(),
+            "SHA256SUMS satırında beklenmeyen ek sütun var"
+        );
+        let filename = raw_filename.strip_prefix('*').unwrap_or(raw_filename);
+        ensure!(
+            !filename.is_empty()
+                && !filename.starts_with('*')
+                && !filename.contains('/')
+                && !filename.contains('\\')
+                && !matches!(filename, "." | "..")
+                && filename
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+            "SHA256SUMS dosya adı geçersiz: {raw_filename}"
+        );
         let digest = verify::decode::<32>(hex_digest)?;
-        map.insert(filename.to_string(), digest);
+        ensure!(
+            map.insert(filename.to_string(), digest).is_none(),
+            "SHA256SUMS içinde yinelenen dosya adı: {filename}"
+        );
     }
     ensure!(!map.is_empty(), "SHA256SUMS boş");
     Ok(map)
+}
+
+fn is_safe_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && !matches!(tag, "." | "..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
 #[derive(Clone, Debug, Deserialize)]

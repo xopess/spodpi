@@ -25,29 +25,32 @@ case "${1:-}" in
         install -Dm0644 "$packaging_dir/polkit/io.github.spodpi.Spodpi.policy" /usr/share/polkit-1/actions/io.github.spodpi.Spodpi.policy
         if [ "$1" = install ]; then
             install -Dm0755 "$release_dir/spodpi-gui" /usr/bin/spodpi-gui
+            ln -sfn spodpi-gui /usr/bin/spodpi
             install -Dm0644 "$packaging_dir/io.github.spodpi.Spodpi.desktop" /usr/share/applications/io.github.spodpi.Spodpi.desktop
             install -Dm0644 "$project_dir/assets/io.github.spodpi.Spodpi.png" /usr/share/icons/hicolor/256x256/apps/io.github.spodpi.Spodpi.png
         fi
         systemd-sysusers /usr/lib/sysusers.d/spodpi.conf
         systemctl daemon-reload
+        systemctl enable spodpi-boot.service 2>/dev/null || :
         systemctl reset-failed spodpi-daemon.service spodpi-boot.service 2>/dev/null || :
         if ! systemctl reload dbus.service; then
             printf '%s\n' 'D-Bus ilkesini etkinleştirmek için yeniden başlatma gerekebilir.' >&2
         fi
-        if systemctl is-active --quiet spodpi-daemon.service || systemctl is-failed --quiet spodpi-daemon.service; then
-            systemctl restart spodpi-daemon.service
+        if [ "${SPODPI_NO_RESTART:-0}" != "1" ]; then
+            if systemctl is-active --quiet spodpi-daemon.service || systemctl is-failed --quiet spodpi-daemon.service; then
+                systemctl restart spodpi-daemon.service
+            fi
         fi
         if [ "$1" = install ] && pgrep -x spodpi-gui >/dev/null 2>&1; then
             printf '%s\n' 'Not: Arka planda (sistem tepsisinde) açık olan eski Spodpi arayüzünü Çıkış düğmesiyle kapatıp yeniden açın.'
         fi
         ;;
     uninstall)
-        if systemctl is-active --quiet spodpi-boot.service; then
-            systemctl stop spodpi-boot.service
-        fi
-        systemctl stop spodpi-daemon.service
-        systemctl disable spodpi-daemon.service
-        rm -f /usr/lib/sysctl.d/60-spodpi-wireguard.conf /usr/lib/spodpi/spodpi-daemon /usr/bin/spodpi-gui \
+        systemctl stop spodpi-boot.service 2>/dev/null || :
+        systemctl disable spodpi-boot.service 2>/dev/null || :
+        systemctl stop spodpi-daemon.service 2>/dev/null || :
+        systemctl disable spodpi-daemon.service 2>/dev/null || :
+        rm -f /usr/lib/sysctl.d/60-spodpi-wireguard.conf /usr/lib/spodpi/spodpi-daemon /usr/bin/spodpi-gui /usr/bin/spodpi \
             /usr/lib/systemd/system/spodpi-daemon.service /usr/lib/sysusers.d/spodpi.conf \
             /usr/lib/systemd/system/spodpi-boot.service \
             /usr/lib/systemd/system/multi-user.target.wants/spodpi-boot.service \

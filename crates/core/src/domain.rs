@@ -6,7 +6,7 @@ use std::{fmt, str::FromStr};
 pub struct Domain(String);
 
 #[derive(Debug, thiserror::Error)]
-#[error("invalid fully qualified domain name")]
+#[error("Geçersiz alan adı")]
 pub struct InvalidDomain;
 
 impl Domain {
