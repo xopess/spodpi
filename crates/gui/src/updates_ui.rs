@@ -32,6 +32,9 @@ struct AboutView {
     engine_value: gtk::Label,
     zapret_button: gtk::Button,
     byedpi_button: gtk::Button,
+    auto_switch: gtk::Switch,
+    interval_spin: gtk::SpinButton,
+    channel_dropdown: gtk::DropDown,
 }
 
 pub struct Updates {
@@ -146,7 +149,15 @@ impl Updates {
         header.add_css_class("spodpi-about-header");
 
         // Top-right 3-dot menu button for all update settings and tools.
-        let (menu_btn, popover, zapret_button, byedpi_button) = self.build_settings_menu(ui);
+        let (
+            menu_btn,
+            popover,
+            zapret_button,
+            byedpi_button,
+            auto_switch,
+            interval_spin,
+            channel_dropdown,
+        ) = self.build_settings_menu(ui);
         header.pack_end(&menu_btn);
         outer.append(&header);
 
@@ -332,6 +343,9 @@ impl Updates {
             engine_value,
             zapret_button,
             byedpi_button,
+            auto_switch,
+            interval_spin,
+            channel_dropdown,
         }));
 
         self.sync_view(ui);
@@ -347,7 +361,15 @@ impl Updates {
     fn build_settings_menu(
         self: &Rc<Self>,
         ui: &Rc<Desktop>,
-    ) -> (gtk::MenuButton, gtk::Popover, gtk::Button, gtk::Button) {
+    ) -> (
+        gtk::MenuButton,
+        gtk::Popover,
+        gtk::Button,
+        gtk::Button,
+        gtk::Switch,
+        gtk::SpinButton,
+        gtk::DropDown,
+    ) {
         let popover = gtk::Popover::new();
         popover.add_css_class("spodpi-about-popover");
 
@@ -492,7 +514,15 @@ impl Updates {
             }
         });
 
-        (menu_btn, popover, zapret_button, byedpi_button)
+        (
+            menu_btn,
+            popover,
+            zapret_button,
+            byedpi_button,
+            auto_switch,
+            interval,
+            channel,
+        )
     }
 
     fn fetch_local_engines(self: &Rc<Self>, ui: &Rc<Desktop>) {
@@ -549,6 +579,9 @@ impl Updates {
                 v.engine_value.clone(),
                 v.zapret_button.clone(),
                 v.byedpi_button.clone(),
+                v.auto_switch.clone(),
+                v.interval_spin.clone(),
+                v.channel_dropdown.clone(),
             )
         }) else {
             return;
@@ -566,6 +599,9 @@ impl Updates {
             engine_value,
             zapret_button,
             byedpi_button,
+            auto_switch,
+            interval_spin,
+            channel_dropdown,
         ) = view;
 
         let busy = self.busy.get();
@@ -605,7 +641,26 @@ impl Updates {
             offer_card.set_visible(false);
         }
 
-        let ch_text = channel_label(ui.preferences.borrow().channel, &ui.strings);
+        let (auto_check, interval_hours, cur_channel) = {
+            let p = ui.preferences.borrow();
+            (
+                p.auto_check,
+                f64::from(p.update_interval_hours.clamp(1, 168)),
+                p.channel,
+            )
+        };
+        if auto_switch.is_active() != auto_check {
+            auto_switch.set_active(auto_check);
+        }
+        if (interval_spin.value() - interval_hours).abs() > 0.5 {
+            interval_spin.set_value(interval_hours);
+        }
+        let ch_idx = u32::from(cur_channel == Channel::Beta);
+        if channel_dropdown.selected() != ch_idx {
+            channel_dropdown.set_selected(ch_idx);
+        }
+
+        let ch_text = channel_label(cur_channel, &ui.strings);
         channel_value.set_label(&ch_text);
 
         let eng_text = self.engine_text.borrow().clone();

@@ -59,6 +59,10 @@ pub struct KillSwitchConfig {
     #[serde(default)]
     pub allow_dns_ips: Vec<IpAddr>,
     #[serde(default)]
+    pub allow_dns_ports: Vec<u16>,
+    #[serde(default)]
+    pub allow_plain_dns: bool,
+    #[serde(default)]
     pub owner_uid: Option<u32>,
 }
 
@@ -256,19 +260,33 @@ pub fn build_killswitch_batch(cfg: &KillSwitchConfig) -> String {
         .filter(|ip| ip.is_ipv6())
         .map(ToString::to_string)
         .collect();
+    let dns_ports: Vec<String> = if cfg.allow_dns_ports.is_empty() {
+        vec!["443".into(), "853".into()]
+    } else {
+        let mut ports: BTreeSet<u16> = [443, 853].into_iter().collect();
+        ports.extend(cfg.allow_dns_ports.iter().copied().filter(|&p| p != 0));
+        ports.into_iter().map(|p| p.to_string()).collect()
+    };
+    let ports_expr = dns_ports.join(", ");
     if !v4_dns.is_empty() {
         let _ = writeln!(
             batch,
-            "add rule inet {KILLSWITCH_TABLE} output ip daddr {{ {} }} tcp dport {{ 443, 853 }} accept",
+            "add rule inet {KILLSWITCH_TABLE} output ip daddr {{ {} }} tcp dport {{ {ports_expr} }} accept",
             v4_dns.join(", ")
         );
     }
     if !v6_dns.is_empty() {
         let _ = writeln!(
             batch,
-            "add rule inet {KILLSWITCH_TABLE} output ip6 daddr {{ {} }} tcp dport {{ 443, 853 }} accept",
+            "add rule inet {KILLSWITCH_TABLE} output ip6 daddr {{ {} }} tcp dport {{ {ports_expr} }} accept",
             v6_dns.join(", ")
         );
+    }
+    if cfg.allow_plain_dns {
+        batch.push_str(&format!(
+            "add rule inet {KILLSWITCH_TABLE} output udp dport 53 accept\n\
+             add rule inet {KILLSWITCH_TABLE} output tcp dport 53 accept\n"
+        ));
     }
     batch.push_str(&format!(
         "add rule inet {KILLSWITCH_TABLE} output ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32 }} accept\n\
@@ -311,9 +329,14 @@ pub async fn killswitch_table_exists() -> bool {
 
 const IPV6_BLOCK_TABLE: &str = "spodpi_ipv6_block";
 
-/// IPv6 engeli: dış VPN taşıyıcılarını (OUTER_VPN_MARKS) ve açık bypass işaretini korur, gerçek TUN adını kullanır (Y09).
+/// IPv6 engeli: dış VPN taşıyıcılarını (OUTER_VPN_MARKS), açık bypass işaretini ve opsiyonel muaf IPv6 uç noktalarını korur (Y09).
+#[cfg(test)]
 pub fn build_ipv6_block_batch() -> String {
-    format!(
+    build_ipv6_block_batch_with_exempt(&[])
+}
+
+pub fn build_ipv6_block_batch_with_exempt(exempt_v6: &[IpAddr]) -> String {
+    let mut batch = format!(
         "add table inet {IPV6_BLOCK_TABLE}\n\
          flush table inet {IPV6_BLOCK_TABLE}\n\
          add chain inet {IPV6_BLOCK_TABLE} spodpi_owned\n\
@@ -321,13 +344,29 @@ pub fn build_ipv6_block_batch() -> String {
          add rule inet {IPV6_BLOCK_TABLE} output oifname {{ \"lo\", \"spodpi-ovpn\", \"spodpi-wg\", \"{SINGBOX_TUN_IFACE}\" }} accept\n\
          add rule inet {IPV6_BLOCK_TABLE} output meta mark & {OUTER_VPN_MARKS:#x} != 0 accept\n\
          add rule inet {IPV6_BLOCK_TABLE} output meta mark & {VPN_BYPASS_MARK:#x} != 0 accept\n\
-         add rule inet {IPV6_BLOCK_TABLE} output ip6 daddr {{ ::1/128, fe80::/10 }} accept\n\
-         add rule inet {IPV6_BLOCK_TABLE} output meta nfproto ipv6 reject with icmpv6 admin-prohibited\n"
-    )
+         add rule inet {IPV6_BLOCK_TABLE} output ip6 daddr {{ ::1/128, fe80::/10 }} accept\n"
+    );
+    let v6_addrs: Vec<String> = exempt_v6
+        .iter()
+        .filter(|ip| ip.is_ipv6())
+        .map(ToString::to_string)
+        .collect();
+    if !v6_addrs.is_empty() {
+        let _ = writeln!(
+            batch,
+            "add rule inet {IPV6_BLOCK_TABLE} output ip6 daddr {{ {} }} accept",
+            v6_addrs.join(", ")
+        );
+    }
+    let _ = writeln!(
+        batch,
+        "add rule inet {IPV6_BLOCK_TABLE} output meta nfproto ipv6 reject with icmpv6 admin-prohibited"
+    );
+    batch
 }
 
-pub async fn install_ipv6_block() -> Result<()> {
-    process::nft_batch(&build_ipv6_block_batch()).await
+pub async fn install_ipv6_block_with_exempt(exempt_v6: &[IpAddr]) -> Result<()> {
+    process::nft_batch(&build_ipv6_block_batch_with_exempt(exempt_v6)).await
 }
 
 pub async fn cleanup_ipv6_block() -> Result<()> {
@@ -855,6 +894,8 @@ mod tests {
                 "1.1.1.1".parse().unwrap(),
                 "2606:4700:4700::1111".parse().unwrap(),
             ],
+            allow_dns_ports: Vec::new(),
+            allow_plain_dns: false,
             owner_uid: Some(1000),
         };
         let batch = build_killswitch_batch(&cfg);

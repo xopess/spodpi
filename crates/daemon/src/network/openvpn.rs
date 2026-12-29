@@ -1086,6 +1086,9 @@ pub fn build_system_nft_batch(enabled: (bool, bool)) -> String {
              add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ip daddr != @bypass4 ct mark set (ct mark & {clear_bypass_mask:#x}) | {MARK:#x}\n"
         ));
     } else {
+        batch.push_str(&format!(
+            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ip daddr @bypass_dyn4 ct mark set (ct mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} meta mark set (meta mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} accept\n"
+        ));
         batch.push_str(&ipv4_guard_rules(TABLE, outer));
     }
     if enabled.1 {
@@ -1096,7 +1099,8 @@ pub fn build_system_nft_batch(enabled: (bool, bool)) -> String {
         ));
     } else {
         batch.push_str(&format!(
-            "add chain inet {TABLE} ipv6_guard {{ type filter hook output priority filter; policy accept; }}\n\
+            "add rule inet {TABLE} output oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr @bypass_dyn6 ct mark set (ct mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} meta mark set (meta mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} accept\n\
+             add chain inet {TABLE} ipv6_guard {{ type filter hook output priority filter; policy accept; }}\n\
              add rule inet {TABLE} ipv6_guard oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr @bypass_dyn6 accept\n\
              add rule inet {TABLE} ipv6_guard oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr != @bypass6 drop\n"
         ));

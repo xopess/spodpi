@@ -233,7 +233,10 @@ pub fn build_system_nft_batch(enabled: (bool, bool), endpoint_ip: IpAddr) -> Str
              add rule inet {TABLE} output meta mark & {outer:#x} == 0 oifname != \"lo\" ip daddr != @bypass4 ct mark set (ct mark & {clear_bypass_mask:#x}) | {MARK:#x}\n"
         ));
     } else {
-        // IPv6-only tünelde IPv4 sızıntısını simetrik engelle (Y09).
+        // IPv6-only tünelde IPv4 bypass işaretini bas ve kalan IPv4 sızıntısını engelle (Y09).
+        batch.push_str(&format!(
+            "add rule inet {TABLE} output meta mark & {outer:#x} == 0 oifname != \"lo\" ip daddr @bypass_dyn4 ct mark set (ct mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} meta mark set (meta mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} accept\n"
+        ));
         batch.push_str(&ipv4_guard_rules(TABLE, outer));
     }
     if enabled.1 {
@@ -243,9 +246,10 @@ pub fn build_system_nft_batch(enabled: (bool, bool), endpoint_ip: IpAddr) -> Str
              add rule inet {TABLE} output meta mark & {outer:#x} == 0 oifname != \"lo\" ip6 daddr != @bypass6 ct mark set (ct mark & {clear_bypass_mask:#x}) | {MARK:#x}\n"
         ));
     } else {
-        // IPv4-only tünelde IPv6 sızıntısını engelle.
+        // IPv4-only tünelde IPv6 bypass işaretini bas (Kill Switch / IPv6 engeli ile uyumlu) ve sızıntıyı engelle.
         batch.push_str(&format!(
-            "add chain inet {TABLE} ipv6_guard {{ type filter hook output priority filter; policy accept; }}\n\
+            "add rule inet {TABLE} output meta mark & {outer:#x} == 0 oifname != \"lo\" ip6 daddr @bypass_dyn6 ct mark set (ct mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} meta mark set (meta mark & {clear_vpn_mask:#x}) | {bypass_mark:#x} accept\n\
+             add chain inet {TABLE} ipv6_guard {{ type filter hook output priority filter; policy accept; }}\n\
              add rule inet {TABLE} ipv6_guard oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr @bypass_dyn6 accept\n\
              add rule inet {TABLE} ipv6_guard oifname != \"lo\" meta mark & {outer:#x} == 0 ip6 daddr != @bypass6 drop\n"
         ));

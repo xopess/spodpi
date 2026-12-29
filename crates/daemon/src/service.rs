@@ -499,7 +499,7 @@ impl Control {
                 validate_custom_dpi_args(&profile.custom_dpi_args)?;
             }
             ensure!(
-                !((profile.wireguard || profile.openvpn)
+                !((profile.wireguard || profile.openvpn || profile.hybrid_vpn)
                     && plan == DpiPlan::Legacy(EngineKind::Zapret)
                     && crate::network::iptables::configured()?),
                 "VPN tüneli ile ağ ad alanı yedeği birlikte kullanılamaz"
@@ -522,11 +522,19 @@ impl Control {
         };
 
         // Sağlayıcı seçimini ve ön denetimini eski oturumu kesmeden yap (Y05, Y20)
+        let use_split_for_hybrid_vpn = profile.uses_split_for_hybrid_vpn();
         let selected_vpn: Option<VpnProvider> = if profile.hybrid_vpn && !profile.dns_only {
-            ensure!(
-                !profile.hybrid_vpn_domains.is_empty() || profile.cgroup_tunnel,
-                "Hibrit mod için VPN sekmesinden en az bir Hibrit VPN alanı veya doğrudan VPN uygulaması ekleyin"
-            );
+            if use_split_for_hybrid_vpn {
+                ensure!(
+                    !matches!(route_scope, RouteScope::Empty) || profile.cgroup_tunnel,
+                    "Bölünmüş tünellemeye göre Hibrit VPN için en az bir servis, alan adı, IP veya doğrudan VPN uygulaması seçin"
+                );
+            } else {
+                ensure!(
+                    !profile.hybrid_vpn_domains.is_empty() || profile.cgroup_tunnel,
+                    "Hibrit mod için VPN sekmesinden en az bir Hibrit VPN alanı veya doğrudan VPN uygulaması ekleyin"
+                );
+            }
             let ovpn_ready = openvpn::summary_strict()?.profile_name.is_some();
             let wg_ready =
                 !wireguard::store_list_strict()?.is_empty() || wireguard::has_legacy_etc_profile();
@@ -575,7 +583,9 @@ impl Control {
         let mut engine_opt: Option<ActiveEngines> = None;
         let mut applied_ks: Option<KillSwitchConfig> = had_ks_cfg.clone();
 
-        let dns_domains_owned: BTreeSet<Domain> = if profile.hybrid_vpn {
+        let dns_domains_owned: BTreeSet<Domain> = if use_split_for_hybrid_vpn {
+            domains.clone()
+        } else if profile.hybrid_vpn {
             domains
                 .iter()
                 .chain(profile.hybrid_vpn_domains.iter())
@@ -584,9 +594,13 @@ impl Control {
         } else {
             domains.clone()
         };
-        let dns_scoped = match &route_scope {
-            RouteScope::System => None,
-            RouteScope::Split { .. } | RouteScope::Empty => Some(&dns_domains_owned),
+        let dns_scoped = if profile.singbox_enabled && profile.singbox_tun {
+            None
+        } else {
+            match &route_scope {
+                RouteScope::System => None,
+                RouteScope::Split { .. } | RouteScope::Empty => Some(&dns_domains_owned),
+            }
         };
         let selected_ip_targets = profile.selected_ip_targets()?;
         let selected_ips: Vec<String> = selected_ip_targets
@@ -602,9 +616,7 @@ impl Control {
         let result = async {
             let uses_vpn = selected_vpn.is_some();
             let start_dns = profile.dns != DnsMode::Off
-                && (dns_scoped.is_none()
-                    || !dns_domains_owned.is_empty()
-                    || !profile.cgroup_tunnel);
+                && (dns_scoped.is_none() || !dns_domains_owned.is_empty());
             if start_dns {
                 dns_srv = Some(
                     Dns::start(
@@ -619,7 +631,7 @@ impl Control {
                         &profile.dns_blocklist_urls,
                         &profile.custom_dns_records,
                         dns_scoped,
-                        uses_vpn,
+                        uses_vpn && dns_scoped.is_some(),
                     )
                     .await?,
                 );
@@ -629,6 +641,20 @@ impl Control {
                 .as_ref()
                 .map(|d| d.upstream_ips().to_vec())
                 .unwrap_or_default();
+            let dns_upstream_ports: Vec<u16> =
+                if profile.dns_provider == spodpi_core::config::DnsProvider::Custom {
+                    let trimmed = profile.custom_dns.trim();
+                    let port = if let Ok(url) = reqwest::Url::parse(trimmed) {
+                        url.port()
+                    } else {
+                        trimmed
+                            .rsplit_once(':')
+                            .and_then(|(_, p)| p.parse::<u16>().ok())
+                    };
+                    port.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
 
             // K02: Yeni oturum Kill Switch istiyorsa, tünel başlamadan önce atomik geçiş Kill Switch'ini uygula!
             if needs_ks {
@@ -641,6 +667,8 @@ impl Control {
                     interface: None,
                     outer_mark,
                     allow_dns_ips: dns_upstream_ips.clone(),
+                    allow_dns_ports: dns_upstream_ports.clone(),
+                    allow_plain_dns: profile.dns == DnsMode::Off,
                     owner_uid: Some(uid),
                 };
                 crate::network::install_killswitch_atomic(&transition_ks).await?;
@@ -653,9 +681,13 @@ impl Control {
 
             if let Some(provider) = selected_vpn {
                 let vpn_scope = if profile.hybrid_vpn {
-                    RouteScope::Split {
-                        domains: profile.hybrid_vpn_domains.clone(),
-                        ips: Vec::new(),
+                    if use_split_for_hybrid_vpn {
+                        route_scope.clone()
+                    } else {
+                        RouteScope::Split {
+                            domains: profile.hybrid_vpn_domains.clone(),
+                            ips: Vec::new(),
+                        }
                     }
                 } else {
                     route_scope.clone()
@@ -766,6 +798,8 @@ impl Control {
                     interface: Some(iface.to_owned()),
                     outer_mark: mark,
                     allow_dns_ips: dns_upstream_ips,
+                    allow_dns_ports: dns_upstream_ports,
+                    allow_plain_dns: false,
                     owner_uid: Some(uid),
                 };
                 crate::network::install_killswitch_atomic(&final_ks).await?;
@@ -778,7 +812,24 @@ impl Control {
                     || wireguard.is_some()
                     || (singbox.is_some() && profile.singbox_tun))
             {
-                crate::network::install_ipv6_block().await?;
+                let mut exempt_v6 = Vec::new();
+                if singbox.is_some()
+                    && profile.singbox_tun
+                    && let Ok(parsed) = spodpi_core::singbox_uri::parse_share_uri(&profile.singbox_uri)
+                {
+                    if let Ok(ip) = parsed.server.parse::<std::net::IpAddr>() {
+                        if ip.is_ipv6() {
+                            exempt_v6.push(ip);
+                        }
+                    } else if let Ok(addrs) = tokio::net::lookup_host((parsed.server.as_str(), parsed.port)).await {
+                        for addr in addrs {
+                            if addr.ip().is_ipv6() {
+                                exempt_v6.push(addr.ip());
+                            }
+                        }
+                    }
+                }
+                crate::network::install_ipv6_block_with_exempt(&exempt_v6).await?;
                 ipv6_blocked = true;
             }
 
@@ -1191,7 +1242,8 @@ impl Control {
             }
             let can_failover = ovpn_failed
                 && active_profile.vpn_failover
-                && state.failover_attempts < MAX_FAILOVER_ATTEMPTS;
+                && state.failover_attempts < MAX_FAILOVER_ATTEMPTS
+                && openvpn::summary().profiles.len() > 1;
             if can_failover {
                 state.failover_attempts += 1;
             }
@@ -1918,7 +1970,17 @@ impl Control {
             profile.normalize();
             {
                 let state = self.data.lock().await;
-                profile.activation(&state.catalog).map_err(failed)?;
+                let (plan, _) = profile.activation(&state.catalog).map_err(failed)?;
+                if plan.starts_nfqws() {
+                    validate_custom_dpi_args(&profile.custom_dpi_args).map_err(failed)?;
+                }
+                dns::preflight_config(
+                    profile.dns,
+                    profile.dns_provider,
+                    &profile.custom_dns,
+                    &profile.custom_dns_records,
+                )
+                .map_err(failed)?;
             }
             let toml = serialize_autostart_profile_checked(&profile).map_err(failed)?;
             process::atomic_write(&path, toml.as_bytes(), 0o600).map_err(failed)?;
@@ -1972,7 +2034,17 @@ impl Control {
             profile.normalize();
             {
                 let state = self.data.lock().await;
-                profile.activation(&state.catalog).map_err(failed)?;
+                let (plan, _) = profile.activation(&state.catalog).map_err(failed)?;
+                if plan.starts_nfqws() {
+                    validate_custom_dpi_args(&profile.custom_dpi_args).map_err(failed)?;
+                }
+                dns::preflight_config(
+                    profile.dns,
+                    profile.dns_provider,
+                    &profile.custom_dns,
+                    &profile.custom_dns_records,
+                )
+                .map_err(failed)?;
             }
             let bytes = serialize_boot_profile_checked(client.uid, &profile).map_err(failed)?;
             process::atomic_write(&path, &bytes, 0o600).map_err(failed)?;
@@ -2324,6 +2396,8 @@ fn clear_boot_vpn_flag(clear_wireguard: bool, clear_openvpn: bool) {
         return;
     };
     let mut changed = false;
+    let had_kill_switch_vpn = boot.profile.kill_switch
+        && ((clear_wireguard && boot.profile.wireguard) || (clear_openvpn && boot.profile.openvpn));
     if clear_wireguard && boot.profile.wireguard {
         boot.profile.wireguard = false;
         changed = true;
@@ -2340,8 +2414,17 @@ fn clear_boot_vpn_flag(clear_wireguard: bool, clear_openvpn: bool) {
         boot.profile.hybrid_vpn = false;
         changed = true;
     }
-    if changed && let Ok(bytes) = serialize_boot_profile_checked(boot.uid, &boot.profile) {
-        let _ = process::atomic_write(&boot_profile_path(), &bytes, 0o600);
+    if changed {
+        let invalid = boot
+            .profile
+            .activation(&spodpi_core::profiles::Catalog::built_in())
+            .is_err();
+        if had_kill_switch_vpn || invalid {
+            // Fail-closed: Kill Switch'li VPN açılış profilini korumasız DPI'ya düşürme, kaldır.
+            let _ = std::fs::remove_file(boot_profile_path());
+        } else if let Ok(bytes) = serialize_boot_profile_checked(boot.uid, &boot.profile) {
+            let _ = process::atomic_write(&boot_profile_path(), &bytes, 0o600);
+        }
     }
 }
 

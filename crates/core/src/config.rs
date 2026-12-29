@@ -491,6 +491,16 @@ impl Default for DnsBlockCategories {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridVpnScope {
+    /// VPN yalnızca VPN sekmesindeki Hibrit VPN alan adlarını ve doğrudan VPN uygulamalarını yönlendirir.
+    #[default]
+    HybridProfile,
+    /// VPN, Bölünmüş tünelleme (Siteler ve Uygulamalar) listesindeki seçili hedefleri yönlendirir.
+    SplitTunnel,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
@@ -512,6 +522,7 @@ pub struct Profile {
     pub hidden_services: BTreeSet<String>,
     pub domains: BTreeSet<Domain>,
     pub hybrid_vpn: bool,
+    pub hybrid_vpn_scope: HybridVpnScope,
     pub hybrid_vpn_domains: BTreeSet<Domain>,
     pub vpn_bypass_domains: BTreeSet<Domain>,
     pub vpn_bypass_tr: bool,
@@ -558,6 +569,7 @@ impl Default for Profile {
             hidden_services: BTreeSet::new(),
             domains: BTreeSet::new(),
             hybrid_vpn: false,
+            hybrid_vpn_scope: HybridVpnScope::HybridProfile,
             hybrid_vpn_domains: BTreeSet::new(),
             vpn_bypass_domains: BTreeSet::new(),
             vpn_bypass_tr: false,
@@ -759,6 +771,20 @@ impl Profile {
         targets.into_iter().take(12).collect()
     }
 
+    /// Bölünmüş tünelleme listesinde en az bir servis, alan adı veya IP hedefi olup olmadığını döndürür.
+    pub fn has_split_targets(&self) -> bool {
+        !self.services.is_empty()
+            || !self.domains.is_empty()
+            || self.service_ips.values().any(|ips| !ips.is_empty())
+    }
+
+    /// Hibrit modda VPN yönlendirmesinin Bölünmüş tünelleme listesini kullanıp kullanmayacağını döndürür.
+    pub fn uses_split_for_hybrid_vpn(&self) -> bool {
+        self.hybrid_vpn
+            && self.traffic_mode == TrafficMode::Split
+            && self.hybrid_vpn_scope == HybridVpnScope::SplitTunnel
+    }
+
     /// Hibrit modda açıkça seçilmiş VPN sağlayıcısını döndürür.
     /// Eski/belirsiz kayıtlar (wireguard=false, openvpn=false) için None döner.
     pub fn hybrid_provider(&self) -> Option<VpnProvider> {
@@ -819,7 +845,13 @@ impl Profile {
             self.hybrid_vpn = false;
             self.singbox_enabled = false;
             if self.dns == DnsMode::Off {
-                self.dns = DnsMode::Dot;
+                self.dns = if self.dns_provider == DnsProvider::Custom
+                    && self.custom_dns.trim().starts_with("https://")
+                {
+                    DnsMode::Doh
+                } else {
+                    DnsMode::Dot
+                };
             }
             return;
         }
@@ -839,7 +871,10 @@ impl Profile {
         if singbox_ready && self.singbox_tun {
             self.wireguard = false;
             self.openvpn = false;
-        } else if (self.wireguard || self.openvpn) && self.kill_switch {
+        } else if (self.wireguard || self.openvpn)
+            && self.kill_switch
+            && self.traffic_mode == TrafficMode::System
+        {
             // Sistem VPN + Kill Switch açıkken sing-box dış çıkışı engelleneceğinden kapatılır.
             self.singbox_enabled = false;
         }
@@ -857,7 +892,15 @@ impl Profile {
         {
             return Err(ProfileError::TooManyDomains);
         }
-        let bypass_count = self.effective_vpn_bypass_domains().len();
+        let bypass_active = (self.singbox_enabled && self.singbox_tun)
+            || ((self.wireguard || self.openvpn)
+                && self.traffic_mode == TrafficMode::System
+                && !self.hybrid_vpn);
+        let bypass_count = if bypass_active {
+            self.effective_vpn_bypass_domains().len()
+        } else {
+            self.vpn_bypass_domains.len()
+        };
         let combined = domains.len() + self.hybrid_vpn_domains.len() + bypass_count + ips.len();
         if combined > MAX_TOTAL_TARGETS {
             return Err(ProfileError::TooManyDomains);
@@ -920,12 +963,46 @@ impl Profile {
         }
 
         if self.hybrid_vpn {
+            if self.uses_split_for_hybrid_vpn() {
+                let domains = match self.selected_domains(catalog) {
+                    Err(ProfileError::Empty) if !selected_ips.is_empty() || self.cgroup_tunnel => {
+                        BTreeSet::new()
+                    }
+                    result => result?,
+                };
+                self.validate_target_limits(&domains, &selected_ips)?;
+                if domains.is_empty() && selected_ips.is_empty() && !self.cgroup_tunnel {
+                    return Err(ProfileError::Empty);
+                }
+                if domains.is_empty() && !selected_ips.is_empty() && self.dns != DnsMode::Off {
+                    return Err(ProfileError::UnsupportedCombination(
+                        "Bölünmüş modda şifreli DNS için en az bir alan adı seçin".into(),
+                    ));
+                }
+                // Seçili bölünmüş hedefler VPN'den geçer; kalan trafik için DPI aşımı çalışır.
+                // Proxy uygulaması açıksa ByeDPI de başlatılır (boş hedef listesiyle Zapret başlatılmaz).
+                let plan = if self.applications {
+                    DpiPlan::Split {
+                        services: false,
+                        applications: true,
+                    }
+                } else {
+                    DpiPlan::System
+                };
+                if self.http_proxy && !plan.starts_byedpi() {
+                    return Err(ProfileError::HttpProxyRequiresSocks);
+                }
+                return Ok((plan, domains));
+            }
             if self.hybrid_vpn_domains.is_empty() && !self.cgroup_tunnel {
                 return Err(ProfileError::Empty);
             }
             let domains = match self.selected_domains(catalog) {
                 Err(ProfileError::Empty)
-                    if !selected_ips.is_empty() || self.applications || self.cgroup_tunnel =>
+                    if self.traffic_mode == TrafficMode::System
+                        || !selected_ips.is_empty()
+                        || self.applications
+                        || self.cgroup_tunnel =>
                 {
                     BTreeSet::new()
                 }
@@ -1466,5 +1543,34 @@ mod tests {
                 .to_string(),
             "Geçersiz alan adı"
         );
+    }
+
+    #[test]
+    fn hybrid_split_tunnel_scope_routes_split_targets_with_dpi_and_rejects_empty() {
+        let catalog = Catalog::built_in();
+        let mut p = Profile {
+            traffic_mode: TrafficMode::Split,
+            hybrid_vpn: true,
+            hybrid_vpn_scope: super::HybridVpnScope::SplitTunnel,
+            openvpn: true,
+            ..Profile::default()
+        };
+        p.services.clear();
+        p.domains.clear();
+        p.hybrid_vpn_domains.clear();
+
+        // Empty split targets must be rejected even if hybrid_vpn_scope is SplitTunnel.
+        assert!(matches!(p.activation(&catalog), Err(ProfileError::Empty)));
+
+        // Adding a split domain makes SplitTunnel hybrid mode valid without hybrid_vpn_domains.
+        p.domains.insert("discord.com".parse().unwrap());
+        assert!(p.uses_split_for_hybrid_vpn());
+        let (plan, domains) = p.activation(&catalog).expect("valid split-tunnel hybrid");
+        assert_eq!(plan, DpiPlan::System);
+        assert!(domains.contains(&"discord.com".parse().unwrap()));
+
+        // When traffic_mode is System, uses_split_for_hybrid_vpn is false.
+        p.traffic_mode = TrafficMode::System;
+        assert!(!p.uses_split_for_hybrid_vpn());
     }
 }

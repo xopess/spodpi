@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use spodpi_core::{
     config::{
-        DnsMode, MAX_REQUEST_BYTES, Profile, ProfileError, QuickMode, TrafficMode, VpnProvider,
-        select_vpn_provider,
+        DnsMode, HybridVpnScope, MAX_REQUEST_BYTES, Profile, ProfileError, QuickMode, TrafficMode,
+        VpnProvider, select_vpn_provider,
     },
     profiles::Catalog,
     singbox_uri::parse_share_uri,
@@ -412,6 +412,10 @@ impl Preferences {
                     profile.openvpn = false;
                 }
             }
+        } else {
+            profile.wireguard &= self.wireguard_enabled;
+            profile.openvpn &= self.openvpn_enabled;
+            profile.singbox_enabled &= self.singbox_enabled;
         }
         profile.normalize();
         profile
@@ -430,7 +434,11 @@ impl Preferences {
             ovpn_ready,
             singbox_uri_valid,
         );
-        if self.profile.hybrid_vpn_domains.is_empty() && !self.profile.cgroup_tunnel {
+        let has_hybrid_targets = !self.profile.hybrid_vpn_domains.is_empty()
+            || self.profile.cgroup_tunnel
+            || (self.profile.traffic_mode == TrafficMode::Split
+                && self.profile.has_split_targets());
+        if !has_hybrid_targets {
             modes.retain(|m| *m != QuickMode::Hybrid);
         }
         modes
@@ -464,11 +472,30 @@ impl Preferences {
                             .to_owned(),
                     );
                 };
-                if self.profile.hybrid_vpn_domains.is_empty() && !self.profile.cgroup_tunnel {
-                    return Err(
-                        "Hibrit mod için VPN sekmesinden en az bir Hibrit VPN alanı veya doğrudan VPN uygulaması ekleyin."
-                            .to_owned(),
-                    );
+                let is_split = self.profile.traffic_mode == TrafficMode::Split;
+                let uses_split_scope =
+                    is_split && self.profile.hybrid_vpn_scope == HybridVpnScope::SplitTunnel;
+                if uses_split_scope {
+                    if !self.profile.has_split_targets() && !self.profile.cgroup_tunnel {
+                        if !self.profile.hybrid_vpn_domains.is_empty() {
+                            self.profile.hybrid_vpn_scope = HybridVpnScope::HybridProfile;
+                        } else {
+                            return Err(
+                                "Bölünmüş tünellemeye göre Hibrit VPN için Siteler ve Uygulamalar sekmesinden en az bir servis, alan adı veya IP seçin."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                } else if self.profile.hybrid_vpn_domains.is_empty() && !self.profile.cgroup_tunnel
+                {
+                    if is_split && self.profile.has_split_targets() {
+                        self.profile.hybrid_vpn_scope = HybridVpnScope::SplitTunnel;
+                    } else {
+                        return Err(
+                            "Hibrit mod için VPN sekmesinden en az bir Hibrit VPN alanı veya doğrudan VPN uygulaması ekleyin."
+                                .to_owned(),
+                        );
+                    }
                 }
                 self.profile.hybrid_vpn = true;
                 self.profile.dns_only = false;
@@ -549,6 +576,13 @@ impl Preferences {
             }
         }
         self.normalize_legacy_traffic_mode();
+        let has_socks = (self.profile.singbox_enabled && !self.profile.singbox_tun)
+            || (self.profile.traffic_mode == TrafficMode::Split
+                && self.apps.iter().any(|a| a.selected)
+                && !self.profile.dns_only);
+        if !has_socks {
+            self.profile.http_proxy = false;
+        }
         self.profile.normalize();
         Ok(())
     }
@@ -897,5 +931,41 @@ mod tests {
         assert!(eff.wireguard);
         assert!(eff.cgroup_tunnel);
         assert!(eff.hybrid_vpn_domains.is_empty());
+    }
+
+    #[test]
+    fn hybrid_quick_mode_supports_split_tunnel_scope_when_split_is_active() {
+        let mut prefs = Preferences {
+            openvpn_enabled: true,
+            ..Default::default()
+        };
+        prefs.profile.traffic_mode = TrafficMode::Split;
+        prefs.profile.services.clear();
+        prefs.profile.domains.clear();
+        prefs.profile.hybrid_vpn_domains.clear();
+        prefs.profile.cgroup_tunnel = false;
+
+        // No split targets and no hybrid domains -> Hybrid unavailable
+        assert!(
+            !prefs
+                .available_quick_modes(false, true)
+                .contains(&QuickMode::Hybrid)
+        );
+
+        // Adding a split target makes Hybrid available even without hybrid_vpn_domains
+        prefs.profile.domains.insert("discord.com".parse().unwrap());
+        assert!(
+            prefs
+                .available_quick_modes(false, true)
+                .contains(&QuickMode::Hybrid)
+        );
+        prefs.profile.hybrid_vpn_scope = HybridVpnScope::SplitTunnel;
+        prefs
+            .apply_quick_mode(QuickMode::Hybrid, false, true)
+            .unwrap();
+        let eff = prefs.effective_profile(false, true);
+        assert!(eff.hybrid_vpn);
+        assert!(eff.openvpn);
+        assert!(eff.uses_split_for_hybrid_vpn());
     }
 }

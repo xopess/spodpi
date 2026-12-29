@@ -16,8 +16,8 @@ use adw::{
 use anyhow::{Context, Result, ensure};
 use spodpi_core::{
     config::{
-        DnsMode, DnsProvider, DpiMethod, MAX_REQUEST_BYTES, QuicMode, QuickMode as CoreQuickMode,
-        Strategy, TrafficMode, select_vpn_provider,
+        DnsMode, DnsProvider, DpiMethod, HybridVpnScope, MAX_REQUEST_BYTES, QuicMode,
+        QuickMode as CoreQuickMode, Strategy, TrafficMode, select_vpn_provider,
     },
     domain::Domain,
     ipc::{
@@ -274,6 +274,7 @@ pub struct Desktop {
     repairing: Cell<bool>,
     presets_list: gtk::ListBox,
     wifi_rules_list: gtk::ListBox,
+    timer_choice: gtk::DropDown,
     logs_raw: RefCell<Vec<String>>,
     log_search: gtk::SearchEntry,
     log_filter: gtk::DropDown,
@@ -1655,6 +1656,7 @@ impl Desktop {
             repairing: Cell::new(false),
             presets_list,
             wifi_rules_list,
+            timer_choice: timer_choice.clone(),
             logs_raw: RefCell::new(Vec::new()),
             log_search: log_search.clone(),
             log_filter: log_filter.clone(),
@@ -1831,6 +1833,29 @@ impl Desktop {
             if previous == mode {
                 return;
             }
+            if mode == TrafficMode::Split && ui.preferences.borrow().profile.hybrid_vpn {
+                let ui_ref = ui.clone();
+                ui.prompt_hybrid_vpn_scope(move |choice| {
+                    let Some(scope) = choice else {
+                        let prev_sync = ui_ref.syncing_widgets.replace(true);
+                        ui_ref
+                            .split_switch
+                            .set_active(previous == TrafficMode::Split);
+                        ui_ref.syncing_widgets.set(prev_sync);
+                        return;
+                    };
+                    let prev_prefs = ui_ref.preferences.borrow().clone();
+                    ui_ref.preferences.borrow_mut().profile.hybrid_vpn_scope = scope;
+                    ui_ref.set_traffic_mode(TrafficMode::Split);
+                    ui_ref.update_dns_warning();
+                    if ui_ref.status.borrow().active {
+                        ui_ref.action(UiAction::SwitchQuickMode(Box::new(prev_prefs)));
+                    } else {
+                        ui_ref.save();
+                    }
+                });
+                return;
+            }
             ui.set_traffic_mode(mode);
             ui.update_dns_warning();
             if ui.status.borrow().active {
@@ -1977,8 +2002,12 @@ impl Desktop {
                 prefs.wireguard_enabled = active;
                 if !active {
                     prefs.profile.wireguard = false;
-                    if prefs.profile.hybrid_vpn && !(prefs.openvpn_enabled && has_ovpn) {
-                        prefs.profile.hybrid_vpn = false;
+                    if prefs.profile.hybrid_vpn {
+                        if prefs.openvpn_enabled && has_ovpn {
+                            prefs.profile.openvpn = true;
+                        } else {
+                            prefs.profile.hybrid_vpn = false;
+                        }
                     }
                 }
             }
@@ -1998,8 +2027,12 @@ impl Desktop {
                 prefs.openvpn_enabled = active;
                 if !active {
                     prefs.profile.openvpn = false;
-                    if prefs.profile.hybrid_vpn && !(prefs.wireguard_enabled && has_wg) {
-                        prefs.profile.hybrid_vpn = false;
+                    if prefs.profile.hybrid_vpn {
+                        if prefs.wireguard_enabled && has_wg {
+                            prefs.profile.wireguard = true;
+                        } else {
+                            prefs.profile.hybrid_vpn = false;
+                        }
                     }
                 }
             }
@@ -2399,11 +2432,14 @@ impl Desktop {
             {
                 let mut prefs = ui.preferences.borrow_mut();
                 prefs.profile.singbox_tun = c.is_active();
-                if c.is_active() && prefs.profile.singbox_enabled {
-                    prefs.profile.wireguard = false;
-                    prefs.profile.openvpn = false;
-                    prefs.profile.hybrid_vpn = false;
-                    prefs.profile.dns_only = false;
+                if c.is_active() {
+                    prefs.profile.http_proxy = false;
+                    if prefs.singbox_enabled {
+                        prefs.profile.wireguard = false;
+                        prefs.profile.openvpn = false;
+                        prefs.profile.hybrid_vpn = false;
+                        prefs.profile.dns_only = false;
+                    }
                 }
             }
             ui.save();
@@ -2569,14 +2605,19 @@ impl Desktop {
                 let url = "https://small.oisd.nl/domainswild2".to_owned();
                 {
                     let mut prefs = ui.preferences.borrow_mut();
+                    prefs.profile.dns_adblock = true;
                     if !prefs.profile.dns_blocklist_urls.contains(&url) {
                         prefs.profile.dns_blocklist_urls.push(url);
                     }
                 }
+                let prev = ui.syncing_widgets.replace(true);
+                ui.dns_adblock_check.set_active(true);
+                ui.syncing_widgets.set(prev);
+                ui.sync_conditional_visibility();
                 ui.save();
                 ui.draw_adblock_lists();
                 ui.draw_custom_dns_records();
-                ui.notify("OISD Small listesi eklendi.");
+                ui.notify("OISD Small listesi eklendi ve AdBlock etkinleştirildi.");
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -2586,14 +2627,19 @@ impl Desktop {
                     "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts".to_owned();
                 {
                     let mut prefs = ui.preferences.borrow_mut();
+                    prefs.profile.dns_adblock = true;
                     if !prefs.profile.dns_blocklist_urls.contains(&url) {
                         prefs.profile.dns_blocklist_urls.push(url);
                     }
                 }
+                let prev = ui.syncing_widgets.replace(true);
+                ui.dns_adblock_check.set_active(true);
+                ui.syncing_widgets.set(prev);
+                ui.sync_conditional_visibility();
                 ui.save();
                 ui.draw_adblock_lists();
                 ui.draw_custom_dns_records();
-                ui.notify("StevenBlack Hosts listesi eklendi.");
+                ui.notify("StevenBlack Hosts listesi eklendi ve AdBlock etkinleştirildi.");
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -2690,7 +2736,9 @@ impl Desktop {
         });
         let weak = Rc::downgrade(&ui);
         timer_choice.connect_selected_notify(move |choice| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade()
+                && !ui.syncing_widgets.get()
+            {
                 let mins: Option<u64> = match choice.selected() {
                     1 => Some(15),
                     2 => Some(30),
@@ -3394,6 +3442,9 @@ impl Desktop {
                 profile.wireguard = false;
                 profile.openvpn = false;
                 profile.kill_switch = false;
+                profile.http_proxy = false;
+                profile.hidden_services.remove("discord");
+                profile.hidden_services.remove("roblox");
                 profile.services = ["discord".into(), "roblox".into()].into();
                 profile.dns = DnsMode::Dot;
                 profile.dns_provider = DnsProvider::Cloudflare;
@@ -3431,6 +3482,8 @@ impl Desktop {
                 profile.openvpn = provider == spodpi_core::config::VpnProvider::OpenVpn;
                 profile.wireguard = provider == spodpi_core::config::VpnProvider::WireGuard;
                 profile.kill_switch = true;
+                profile.block_ipv6_on_vpn = true;
+                profile.http_proxy = false;
                 profile.dns = DnsMode::Dot;
                 profile.dns_provider = DnsProvider::Quad9;
                 ui.apply_preset_profile("Tam Gizlilik (VPN)", profile);
@@ -3440,12 +3493,14 @@ impl Desktop {
         preset_dns.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
                 let mut profile = ui.preferences.borrow().profile.clone();
+                profile.traffic_mode = TrafficMode::System;
                 profile.dns_only = true;
                 profile.hybrid_vpn = false;
                 profile.singbox_enabled = false;
                 profile.wireguard = false;
                 profile.openvpn = false;
                 profile.kill_switch = false;
+                profile.http_proxy = false;
                 profile.dns = DnsMode::Dot;
                 if profile.dns_provider == DnsProvider::Custom
                     && profile.custom_dns.trim().is_empty()
@@ -3864,7 +3919,24 @@ impl Desktop {
 
         let mut details = Vec::new();
         if status.active {
-            if status.openvpn_active {
+            if status.hybrid_vpn_active {
+                let vpn_name = if status.openvpn_active {
+                    "OpenVPN"
+                } else {
+                    "WireGuard"
+                };
+                let scope_note = if self
+                    .preferences
+                    .borrow()
+                    .profile
+                    .uses_split_for_hybrid_vpn()
+                {
+                    "Bölünmüş tünelleme"
+                } else {
+                    "Hibrit profili"
+                };
+                details.push(format!("Hibrit · {vpn_name} ({scope_note}) + DPI"));
+            } else if status.openvpn_active {
                 details.push(if status.traffic_mode == Some(TrafficMode::System) {
                     "İnternet bağlantınız OpenVPN ile korunuyor".to_owned()
                 } else {
@@ -4409,6 +4481,9 @@ impl Desktop {
         }
         if matches!(action, UiAction::Stop) {
             self.auto_disconnect_at.set(None);
+            let prev = self.syncing_widgets.replace(true);
+            self.timer_choice.set_selected(0);
+            self.syncing_widgets.set(prev);
         }
         self.local_error.set(false);
         self.toggle.set_sensitive(false);
@@ -4430,7 +4505,9 @@ impl Desktop {
                     UiAction::Start
                     | UiAction::ChangeTrafficMode(_)
                     | UiAction::SwitchQuickMode(_) => {
-                        if profile.cgroup_tunnel {
+                        if profile.cgroup_tunnel
+                            && (profile.wireguard || profile.openvpn || profile.hybrid_vpn)
+                        {
                             tokio::task::spawn_blocking(|| {
                                 preferences::ensure_user_slice(preferences::CGROUP_APP_SLICE)
                             })
@@ -4510,7 +4587,19 @@ impl Desktop {
                                 ui.notify(&error.to_string());
                             }
                         }
-                        UiAction::RestoreDns => ui.dns_choice.set_selected(0),
+                        UiAction::RestoreDns => {
+                            {
+                                let mut prefs = ui.preferences.borrow_mut();
+                                prefs.profile.dns = DnsMode::Off;
+                                prefs.profile.dns_only = false;
+                            }
+                            let prev = ui.syncing_widgets.replace(true);
+                            ui.dns_choice.set_selected(0);
+                            ui.syncing_widgets.set(prev);
+                            ui.update_dns_warning();
+                            ui.sync_conditional_visibility();
+                            ui.save();
+                        }
                         _ => (),
                     }
                 }
@@ -5831,6 +5920,11 @@ impl Desktop {
                         prefs.profile.singbox_enabled = false;
                         prefs.profile.wireguard = is_wg;
                         prefs.profile.openvpn = !is_wg;
+                        if prefs.profile.traffic_mode == TrafficMode::System
+                            || !prefs.apps.iter().any(|a| a.selected)
+                        {
+                            prefs.profile.http_proxy = false;
+                        }
                         (prefs.effective_profile(wg_r, ovpn_r), wg_r, ovpn_r)
                     };
                     let _ = (has_wg, has_ovpn);
@@ -5856,6 +5950,8 @@ impl Desktop {
                             ui.acting.set(false);
                             match res {
                                 Ok(()) => {
+                                    ui.sync_widgets_from_preferences();
+                                    ui.render_mode_badge(&ui.status.borrow());
                                     ui.save();
                                     ui.local_error.set(false);
                                     ui.dirty_banner.set_reveal_child(false);
@@ -6451,7 +6547,7 @@ impl Desktop {
                             ));
                             return;
                         }
-                        if ui.select_quick_mode(target_mode).is_ok() {
+                        if ui.apply_quick_mode_with_scope(target_mode, None).is_ok() {
                             if prev.is_none() {
                                 ui.pre_process_mode.set(Some(cur_mode));
                                 ui.pre_process_was_active.set(was_active);
@@ -6471,9 +6567,21 @@ impl Desktop {
                         ui.last_process_rule.replace(None);
                         let prev_was_active = ui.pre_process_was_active.replace(false);
                         if let Some(prev_mode) = ui.pre_process_mode.take() {
-                            let _ = ui.select_quick_mode(prev_mode);
                             if !prev_was_active && ui.status.borrow().active {
+                                let (wg_ready, ovpn_ready) = {
+                                    let st = ui.status.borrow();
+                                    (st.wireguard_imported, st.openvpn_profile.is_some())
+                                };
+                                let _ = ui.preferences.borrow_mut().apply_quick_mode(
+                                    prev_mode.to_core(),
+                                    wg_ready,
+                                    ovpn_ready,
+                                );
+                                ui.sync_widgets_from_preferences();
+                                ui.save();
                                 ui.action(UiAction::Stop);
+                            } else {
+                                let _ = ui.apply_quick_mode_with_scope(prev_mode, None);
                             }
                             ui.send_desktop_notification(
                                 "Spodpi Otomatik Mod",
@@ -6627,7 +6735,7 @@ impl Desktop {
                         ));
                         continue;
                     }
-                    if self.select_quick_mode(target).is_ok() {
+                    if self.apply_quick_mode_with_scope(target, None).is_ok() {
                         if !status.active {
                             self.action(UiAction::Start);
                         }
@@ -6779,7 +6887,13 @@ impl Desktop {
                 let connected = st.active;
                 let dns_on = prof.dns != DnsMode::Off;
                 let adblock_on = dns_on && prof.dns_adblock;
-                let ipv6_ok = prof.block_ipv6_on_vpn;
+                let vpn_configured = {
+                    let prefs = ui.preferences.borrow();
+                    prefs.wireguard_enabled
+                        || prefs.openvpn_enabled
+                        || (prefs.singbox_enabled && prof.singbox_tun)
+                };
+                let ipv6_ok = !vpn_configured || prof.block_ipv6_on_vpn;
                 let watchdog_on = prof.auto_reconnect;
                 if connected {
                     score += 20;
@@ -6869,8 +6983,15 @@ impl Desktop {
                     Some("DNS Aç"),
                     Some(Box::new(|ui| {
                         ui.preferences.borrow_mut().profile.dns = DnsMode::Dot;
+                        let prev = ui.syncing_widgets.replace(true);
                         ui.dns_choice.set_selected(DnsMode::Dot as u32);
+                        ui.syncing_widgets.set(prev);
+                        ui.update_dns_warning();
+                        ui.sync_conditional_visibility();
                         ui.save();
+                        if ui.status.borrow().active {
+                            ui.dirty_banner.set_reveal_child(true);
+                        }
                         ui.notify("Şifreli DNS (DoT) açıldı.");
                     })),
                 );
@@ -6879,38 +7000,58 @@ impl Desktop {
                     adblock_on,
                     Some("AdBlock Aç"),
                     Some(Box::new(|ui| {
-                        {
+                        let dns_mode = {
                             let mut p = ui.preferences.borrow_mut();
                             if p.profile.dns == DnsMode::Off {
                                 p.profile.dns = DnsMode::Dot;
                             }
                             p.profile.dns_adblock = true;
-                        }
-                        ui.dns_choice.set_selected(DnsMode::Dot as u32);
+                            p.profile.dns
+                        };
+                        let prev = ui.syncing_widgets.replace(true);
+                        ui.dns_choice.set_selected(dns_mode as u32);
                         ui.dns_adblock_check.set_active(true);
+                        ui.syncing_widgets.set(prev);
+                        ui.update_dns_warning();
+                        ui.sync_conditional_visibility();
                         ui.save();
+                        if ui.status.borrow().active {
+                            ui.dirty_banner.set_reveal_child(true);
+                        }
                         ui.notify("AdBlock etkinleştirildi.");
                     })),
                 );
-                add_row(
-                    "VPN IPv6 Sızıntı Koruması",
-                    ipv6_ok,
-                    Some("IPv6 Engelle"),
-                    Some(Box::new(|ui| {
-                        ui.preferences.borrow_mut().profile.block_ipv6_on_vpn = true;
-                        ui.block_ipv6_check.set_active(true);
-                        ui.save();
-                        ui.notify("IPv6 sızıntı koruması açıldı.");
-                    })),
-                );
+                if vpn_configured {
+                    add_row(
+                        "VPN IPv6 Sızıntı Koruması",
+                        ipv6_ok,
+                        Some("IPv6 Engelle"),
+                        Some(Box::new(|ui| {
+                            ui.preferences.borrow_mut().profile.block_ipv6_on_vpn = true;
+                            let prev = ui.syncing_widgets.replace(true);
+                            ui.block_ipv6_check.set_active(true);
+                            ui.syncing_widgets.set(prev);
+                            ui.save();
+                            if ui.status.borrow().active {
+                                ui.dirty_banner.set_reveal_child(true);
+                            }
+                            ui.notify("IPv6 sızıntı koruması açıldı.");
+                        })),
+                    );
+                }
                 add_row(
                     "Kopma Bekçisi (Otomatik Yeniden Bağlanma)",
                     watchdog_on,
                     Some("Watchdog Aç"),
                     Some(Box::new(|ui| {
                         ui.preferences.borrow_mut().profile.auto_reconnect = true;
+                        let prev = ui.syncing_widgets.replace(true);
                         ui.auto_reconnect_check.set_active(true);
+                        ui.syncing_widgets.set(prev);
                         ui.save();
+                        if ui.status.borrow().active {
+                            ui.dirty_banner.set_reveal_child(true);
+                        }
                         ui.notify("Kopma Bekçisi (Watchdog) açıldı.");
                     })),
                 );
@@ -6970,8 +7111,15 @@ impl Desktop {
                         prefs.profile.dns = DnsMode::Doh;
                         prefs.profile.dns_provider = prov;
                         prefs.profile.auto_reconnect = true;
+                        prefs.profile.dns_only = false;
+                        prefs.profile.wireguard = false;
+                        prefs.profile.openvpn = false;
+                        prefs.profile.hybrid_vpn = false;
+                        prefs.profile.singbox_enabled = false;
+                        prefs.profile.http_proxy = false;
                     }
                     ui.sync_widgets_from_preferences();
+                    ui.render_mode_badge(&ui.status.borrow());
                     ui.save();
                     ui.notify(&format!(
                         "Auto-Pilot: Doğrulanmış en hızlı DoH DNS {name} ({ms} ms) seçildi, şimdi en iyi DPI stratejisi taranıyor…"
@@ -7290,26 +7438,34 @@ impl Desktop {
                                 spodpi_core::config::VpnProvider::OpenVpn => QuickMode::OpenVpn,
                                 spodpi_core::config::VpnProvider::WireGuard => QuickMode::WireGuard,
                             };
-                            let prev_ks = ui.preferences.borrow().profile.kill_switch;
-                            let prev_tm = ui.preferences.borrow().profile.traffic_mode;
-                            ui.preferences.borrow_mut().profile.kill_switch = ks;
-                            let prev_sync = ui.syncing_widgets.replace(true);
-                            ui.vpn_kill_switch.set_active(ks);
-                            ui.syncing_widgets.set(prev_sync);
+                            let prev_prefs = ui.preferences.borrow().clone();
+                            let (wg_ready, ovpn_ready) =
+                                (status.wireguard_imported, status.openvpn_profile.is_some());
+                            let mut candidate = prev_prefs.clone();
+                            candidate.profile.kill_switch = ks;
                             if ks {
-                                ui.set_traffic_mode(TrafficMode::System);
+                                candidate.profile.traffic_mode = TrafficMode::System;
+                                candidate.profile.http_proxy = false;
                             }
-                            match ui.select_quick_mode(target_mode) {
+                            match candidate.apply_quick_mode(
+                                target_mode.to_core(),
+                                wg_ready,
+                                ovpn_ready,
+                            ) {
                                 Ok(()) => {
-                                    if !status.active {
+                                    ui.preferences.replace(candidate);
+                                    ui.sync_widgets_from_preferences();
+                                    ui.render_mode_badge(&ui.status.borrow());
+                                    if status.active {
+                                        ui.action(UiAction::SwitchQuickMode(Box::new(prev_prefs)));
+                                    } else {
+                                        ui.save();
                                         ui.action(UiAction::Start);
                                     }
                                     true
                                 }
-                                Err(_) => {
-                                    ui.preferences.borrow_mut().profile.kill_switch = prev_ks;
-                                    ui.set_traffic_mode(prev_tm);
-                                    ui.sync_widgets_from_preferences();
+                                Err(msg) => {
+                                    ui.notify(&msg);
                                     false
                                 }
                             }
@@ -8295,10 +8451,13 @@ impl Desktop {
         let profile = &prefs.profile;
         let is_split = profile.traffic_mode == TrafficMode::Split;
         self.split_body.set_visible(is_split);
-        let vpn_any = prefs.wireguard_enabled
-            || prefs.openvpn_enabled
-            || (prefs.singbox_enabled && profile.singbox_tun);
+        let classic_vpn = prefs.wireguard_enabled || prefs.openvpn_enabled;
+        let vpn_any = classic_vpn || (prefs.singbox_enabled && profile.singbox_tun);
         self.vpn_common_controls.set_visible(vpn_any);
+        self.vpn_kill_switch.set_visible(
+            classic_vpn && profile.traffic_mode == TrafficMode::System && !profile.hybrid_vpn,
+        );
+        self.vpn_failover_check.set_visible(prefs.openvpn_enabled);
         let system_tunnel_bypass_applicable = (prefs.singbox_enabled && profile.singbox_tun)
             || ((prefs.wireguard_enabled || prefs.openvpn_enabled)
                 && profile.traffic_mode == TrafficMode::System
@@ -8477,22 +8636,7 @@ impl Desktop {
             }
         } else {
             let prefs = self.preferences.borrow();
-            if prefs.profile.hybrid_vpn {
-                QuickMode::Hybrid
-            } else if prefs.profile.singbox_enabled
-                && !prefs.profile.openvpn
-                && !prefs.profile.wireguard
-            {
-                QuickMode::SingBox
-            } else if prefs.profile.openvpn {
-                QuickMode::OpenVpn
-            } else if prefs.profile.wireguard {
-                QuickMode::WireGuard
-            } else if prefs.profile.dns_only {
-                QuickMode::DnsOnly
-            } else {
-                QuickMode::Dpi
-            }
+            QuickMode::from_core(CoreQuickMode::from_profile(&prefs.profile))
         }
     }
 
@@ -8588,6 +8732,30 @@ impl Desktop {
         if !self.ready.get() || self.acting.get() {
             return Err("Uygulama şu anda meşgul".into());
         }
+        if mode == QuickMode::Hybrid
+            && self.preferences.borrow().profile.traffic_mode == TrafficMode::Split
+        {
+            let ui_ref = self.clone();
+            self.prompt_hybrid_vpn_scope(move |choice| {
+                if let Some(scope) = choice {
+                    let _ = ui_ref.apply_quick_mode_with_scope(QuickMode::Hybrid, Some(scope));
+                } else {
+                    ui_ref.render_mode_badge(&ui_ref.status.borrow());
+                }
+            });
+            return Ok(());
+        }
+        self.apply_quick_mode_with_scope(mode, None)
+    }
+
+    fn apply_quick_mode_with_scope(
+        self: &Rc<Self>,
+        mode: QuickMode,
+        hybrid_scope: Option<HybridVpnScope>,
+    ) -> Result<(), String> {
+        if !self.ready.get() || self.acting.get() {
+            return Err("Uygulama şu anda meşgul".into());
+        }
         let (is_active, wg_ready, ovpn_ready) = {
             let status = self.status.borrow();
             (
@@ -8598,6 +8766,9 @@ impl Desktop {
         };
         let prev_prefs = self.preferences.borrow().clone();
         let mut candidate = prev_prefs.clone();
+        if let Some(scope) = hybrid_scope {
+            candidate.profile.hybrid_vpn_scope = scope;
+        }
         if let Err(msg) = candidate.apply_quick_mode(mode.to_core(), wg_ready, ovpn_ready) {
             self.notify(&msg);
             return Err(msg);
@@ -8618,6 +8789,142 @@ impl Desktop {
             self.save();
         }
         Ok(())
+    }
+
+    fn prompt_hybrid_vpn_scope<F>(self: &Rc<Self>, on_choice: F)
+    where
+        F: Fn(Option<HybridVpnScope>) + 'static,
+    {
+        if !self.window.is_visible() {
+            self.window.present();
+        }
+        let (has_split, has_hybrid, has_cgroup) = {
+            let p = &self.preferences.borrow().profile;
+            (
+                p.has_split_targets(),
+                !p.hybrid_vpn_domains.is_empty(),
+                p.cgroup_tunnel,
+            )
+        };
+        let can_split = has_split || has_cgroup;
+        let can_hybrid = has_hybrid || has_cgroup;
+
+        let dialog = adw::Window::builder()
+            .title("Hibrit VPN Kapsamı")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(460)
+            .resizable(false)
+            .build();
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        outer.append(&adw::HeaderBar::new());
+
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        body.set_margin_top(18);
+        body.set_margin_bottom(22);
+        body.set_margin_start(22);
+        body.set_margin_end(22);
+
+        let heading = label("Bölünmüş tünelleme açıkken Hibrit VPN nasıl çalışsın?");
+        heading.add_css_class("title-3");
+        body.append(&heading);
+
+        let split_desc = label(
+            "Siteler ve Uygulamalar sekmesinde seçtiğin servisler, alan adları ve IP'ler VPN'den geçer; kalan trafik DPI aşımı ile çalışır.",
+        );
+        split_desc.add_css_class("dim-label");
+        let split_btn = gtk::Button::with_label("Bölünmüş tünellemeye göre VPN kullan");
+        split_btn.add_css_class("suggested-action");
+        split_btn.set_sensitive(can_split);
+        if !can_split {
+            split_btn.set_tooltip_text(Some(
+                "Siteler ve Uygulamalar sekmesinden en az bir servis, alan adı veya IP seçin",
+            ));
+        }
+        body.append(&split_btn);
+        body.append(&split_desc);
+
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let hybrid_desc = label(
+            "Yalnızca VPN sekmesindeki Hibrit VPN listesi ve doğrudan VPN uygulamaları VPN'den geçer; Bölünmüş tünelleme hedefleri DPI aşımı kullanır.",
+        );
+        hybrid_desc.add_css_class("dim-label");
+        let hybrid_btn = gtk::Button::with_label("Hibrit profilini kullan");
+        hybrid_btn.set_sensitive(can_hybrid);
+        if !can_hybrid {
+            hybrid_btn.set_tooltip_text(Some(
+                "VPN sekmesinden en az bir Hibrit VPN alanı veya doğrudan VPN uygulaması ekleyin",
+            ));
+        }
+        body.append(&hybrid_btn);
+        body.append(&hybrid_desc);
+
+        let cancel_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cancel_row.set_halign(gtk::Align::End);
+        cancel_row.set_margin_top(6);
+        let cancel_btn = gtk::Button::with_label("İptal");
+        cancel_row.append(&cancel_btn);
+        body.append(&cancel_row);
+
+        outer.append(&body);
+        dialog.set_content(Some(&outer));
+
+        let callback: Rc<dyn Fn(Option<HybridVpnScope>)> = Rc::new(on_choice);
+        let resolved = Rc::new(Cell::new(false));
+
+        let dlg = dialog.clone();
+        let cb = callback.clone();
+        let res = resolved.clone();
+        split_btn.connect_clicked(move |_| {
+            if !res.replace(true) {
+                cb(Some(HybridVpnScope::SplitTunnel));
+            }
+            dlg.close();
+        });
+
+        let dlg = dialog.clone();
+        let cb = callback.clone();
+        let res = resolved.clone();
+        hybrid_btn.connect_clicked(move |_| {
+            if !res.replace(true) {
+                cb(Some(HybridVpnScope::HybridProfile));
+            }
+            dlg.close();
+        });
+
+        let dlg = dialog.clone();
+        let cb = callback.clone();
+        let res = resolved.clone();
+        cancel_btn.connect_clicked(move |_| {
+            if !res.replace(true) {
+                cb(None);
+            }
+            dlg.close();
+        });
+
+        let key_ctl = gtk::EventControllerKey::new();
+        let dlg = dialog.clone();
+        key_ctl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                dlg.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        dialog.add_controller(key_ctl);
+
+        let cb = callback;
+        let res = resolved;
+        dialog.connect_close_request(move |_| {
+            if !res.replace(true) {
+                cb(None);
+            }
+            glib::Propagation::Proceed
+        });
+
+        dialog.present();
     }
 
     fn animate_thumb(&self, target: f64) {

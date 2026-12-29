@@ -1,5 +1,5 @@
 Name:           spodpi
-Version:        2.0.0
+Version:        2.0.1
 Release:        1%{?dist}
 Summary:        Linux desktop DPI bypass, encrypted DNS, AdBlock and split-tunnel VPN
 License:        MIT

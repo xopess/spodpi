@@ -188,6 +188,11 @@ fn run(args: &[String]) -> Result<()> {
                 let prefs = Preferences::load()?;
                 let profile = prefs
                     .effective_profile(status.wireguard_imported, status.openvpn_profile.is_some());
+                if profile.cgroup_tunnel
+                    && (profile.wireguard || profile.openvpn || profile.hybrid_vpn)
+                {
+                    preferences::ensure_user_slice(preferences::CGROUP_APP_SLICE)?;
+                }
                 let json = serde_json::to_string(&profile)?;
                 backend.call::<_, ()>("Start", &(json,)).await?;
                 println!("Spodpi etkinleştirildi.");
@@ -208,6 +213,11 @@ fn run(args: &[String]) -> Result<()> {
                         status.wireguard_imported,
                         status.openvpn_profile.is_some(),
                     );
+                    if profile.cgroup_tunnel
+                        && (profile.wireguard || profile.openvpn || profile.hybrid_vpn)
+                    {
+                        preferences::ensure_user_slice(preferences::CGROUP_APP_SLICE)?;
+                    }
                     let json = serde_json::to_string(&profile)?;
                     backend.call::<_, ()>("Start", &(json,)).await?;
                 }
