@@ -968,4 +968,48 @@ mod tests {
         assert!(eff.openvpn);
         assert!(eff.uses_split_for_hybrid_vpn());
     }
+
+    #[test]
+    fn effective_profile_masks_disabled_tunnels_and_quick_mode_clears_incompatible_http_proxy() {
+        // 1. Disabled tunnel flags must mask stale profile flags
+        let mut prefs = Preferences {
+            wireguard_enabled: false,
+            openvpn_enabled: false,
+            singbox_enabled: false,
+            ..Default::default()
+        };
+        prefs.profile.wireguard = true;
+        prefs.profile.singbox_enabled = true;
+        let eff = prefs.effective_profile(true, true);
+        assert!(!eff.wireguard);
+        assert!(!eff.openvpn);
+        assert!(!eff.singbox_enabled);
+
+        // 2. Switching to DnsOnly clears http_proxy
+        prefs.profile.dns = DnsMode::Dot;
+        prefs.profile.http_proxy = true;
+        prefs
+            .apply_quick_mode(QuickMode::DnsOnly, false, false)
+            .unwrap();
+        assert!(!prefs.profile.http_proxy);
+
+        // 3. SplitTunnel with empty split targets falls back to HybridProfile when hybrid_vpn_domains is non-empty
+        prefs.openvpn_enabled = true;
+        prefs.profile.traffic_mode = TrafficMode::Split;
+        prefs.profile.services.clear();
+        prefs.profile.domains.clear();
+        prefs.profile.hybrid_vpn_scope = HybridVpnScope::SplitTunnel;
+        prefs
+            .profile
+            .hybrid_vpn_domains
+            .insert("openai.com".parse().unwrap());
+        prefs
+            .apply_quick_mode(QuickMode::Hybrid, false, true)
+            .unwrap();
+        assert_eq!(
+            prefs.profile.hybrid_vpn_scope,
+            HybridVpnScope::HybridProfile
+        );
+        assert!(prefs.profile.hybrid_vpn && prefs.profile.openvpn);
+    }
 }

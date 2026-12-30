@@ -1573,4 +1573,90 @@ mod tests {
         p.traffic_mode = TrafficMode::System;
         assert!(!p.uses_split_for_hybrid_vpn());
     }
+
+    #[test]
+    fn conflict_regression_checks_normalize_hybrid_system_and_bypass_limits() {
+        let catalog = Catalog::built_in();
+
+        // 1. dns_only + Custom DoH URL must normalize to Doh, not Dot
+        let mut doh_only = Profile {
+            dns_only: true,
+            dns: DnsMode::Off,
+            dns_provider: super::DnsProvider::Custom,
+            custom_dns: "https://dns.example.com/dns-query".into(),
+            ..Profile::default()
+        };
+        doh_only.normalize();
+        assert_eq!(doh_only.dns, DnsMode::Doh);
+
+        // 2. Split VPN + kill_switch must NOT clear singbox_enabled
+        let mut split_ks = Profile {
+            traffic_mode: TrafficMode::Split,
+            wireguard: true,
+            kill_switch: true,
+            singbox_enabled: true,
+            singbox_tun: false,
+            singbox_uri: "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443".into(),
+            ..Profile::default()
+        };
+        split_ks.normalize();
+        assert!(split_ks.singbox_enabled);
+
+        // 3. Hybrid + System + empty services/domains must succeed with DpiPlan::System
+        let mut hyb_sys = Profile {
+            traffic_mode: TrafficMode::System,
+            hybrid_vpn: true,
+            openvpn: true,
+            ..Profile::default()
+        };
+        hyb_sys.services.clear();
+        hyb_sys.domains.clear();
+        hyb_sys
+            .hybrid_vpn_domains
+            .insert("openai.com".parse().unwrap());
+        let (plan, domains) = hyb_sys
+            .activation(&catalog)
+            .expect("hybrid system with empty split list must activate");
+        assert_eq!(plan, DpiPlan::System);
+        assert!(domains.is_empty());
+
+        // 4. Hybrid + SplitTunnel + applications + cgroup_tunnel + empty targets must NOT start Zapret with services=true
+        let mut hyb_app = Profile {
+            traffic_mode: TrafficMode::Split,
+            hybrid_vpn: true,
+            hybrid_vpn_scope: super::HybridVpnScope::SplitTunnel,
+            openvpn: true,
+            applications: true,
+            cgroup_tunnel: true,
+            ..Profile::default()
+        };
+        hyb_app.services.clear();
+        hyb_app.domains.clear();
+        let (plan, _) = hyb_app.activation(&catalog).unwrap();
+        assert_eq!(
+            plan,
+            DpiPlan::Split {
+                services: false,
+                applications: true,
+            }
+        );
+
+        // 5. Hidden vpn_bypass_tr (26 domains) in Split DPI mode must not eat into MAX_TOTAL_TARGETS (256)
+        let mut bypass_inactive = Profile {
+            traffic_mode: TrafficMode::Split,
+            vpn_bypass_tr: true,
+            ..Profile::default()
+        };
+        bypass_inactive.services.clear();
+        let mut doms = std::collections::BTreeSet::new();
+        for i in 0..120 {
+            doms.insert(format!("s{i}.example.com").parse().unwrap());
+        }
+        for i in 0..120 {
+            bypass_inactive
+                .hybrid_vpn_domains
+                .insert(format!("h{i}.example.com").parse().unwrap());
+        }
+        assert!(bypass_inactive.validate_target_limits(&doms, &[]).is_ok());
+    }
 }

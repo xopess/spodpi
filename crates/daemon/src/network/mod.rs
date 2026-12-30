@@ -920,6 +920,35 @@ mod tests {
         assert!(!batch.contains("spodpi-tun"));
         assert!(batch.contains(&format!("meta mark & {OUTER_VPN_MARKS:#x} != 0 accept")));
         assert!(batch.contains(&format!("meta mark & {VPN_BYPASS_MARK:#x} != 0 accept")));
+
+        // Custom DNS ports + transition plain DNS in Kill Switch
+        let ks_custom = KillSwitchConfig {
+            interface: None,
+            outer_mark: OVPN_OUTER_MARK,
+            allow_dns_ips: vec!["9.9.9.9".parse().unwrap()],
+            allow_dns_ports: vec![8853],
+            allow_plain_dns: true,
+            owner_uid: Some(1000),
+        };
+        let ks_batch = build_killswitch_batch(&ks_custom);
+        assert!(ks_batch.contains("ip daddr { 9.9.9.9 } tcp dport { 443, 853, 8853 } accept"));
+        assert!(ks_batch.contains("udp dport 53 accept"));
+        assert!(ks_batch.contains("tcp dport 53 accept"));
+
+        // Exempt IPv6 sing-box server in ipv6_block
+        let exempt_v6: IpAddr = "2001:db8::42".parse().unwrap();
+        let sb_v6_batch = build_ipv6_block_batch_with_exempt(&[exempt_v6]);
+        assert!(sb_v6_batch.contains("ip6 daddr { 2001:db8::42 } accept"));
+
+        // Single-family IPv4-only VPN marks @bypass_dyn6 with VPN_BYPASS_MARK
+        let wg_v4_only = crate::network::wireguard::build_system_nft_batch(
+            (true, false),
+            "203.0.113.10".parse().unwrap(),
+        );
+        assert!(wg_v4_only.contains(&format!(
+            "ip6 daddr @bypass_dyn6 ct mark set (ct mark & {:#x}) | {VPN_BYPASS_MARK:#x}",
+            !WG_MARK
+        )));
     }
 
     #[test]
