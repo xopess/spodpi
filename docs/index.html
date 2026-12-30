@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spodpi — Linux DPI Aşımı, Şifreli DNS, AdBlock ve Hibrit VPN Uygulaması</title>
+  <meta name="description" content="Spodpi, Linux masaüstü için GTK4/Libadwaita arayüzlü açık kaynaklı DPI aşımı (Zapret & ByeDPI), şifreli DNS (DoH/DoT), AdBlock, WireGuard, OpenVPN ve sing-box (VLESS/Trojan/Hysteria2) uygulamasıdır.">
+  <meta name="keywords" content="Spodpi, Linux DPI bypass, Zapret GUI Linux, ByeDPI GUI, GoodbyeDPI Linux alternatifi, şifreli DNS Linux, DoH, DoT, AdBlock, WireGuard GUI, OpenVPN GUI, sing-box Linux, bölünmüş tünelleme, Hibrit VPN">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://xopess.github.io/spodpi/">
+  <link rel="icon" type="image/png" href="spodpi-icon.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Spodpi — Linux DPI Bypass, Encrypted DNS, AdBlock & Hybrid VPN">
+  <meta property="og:description" content="Linux için GTK4/Libadwaita arayüzlü DPI aşımı (Zapret/ByeDPI), şifreli DNS (DoH/DoT), AdBlock, WireGuard, OpenVPN ve sing-box masaüstü uygulaması.">
+  <meta property="og:url" content="https://xopess.github.io/spodpi/">
+  <meta property="og:image" content="https://xopess.github.io/spodpi/spodpi-icon.png">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Spodpi — Linux DPI Bypass, Encrypted DNS, AdBlock & Hybrid VPN">
+  <meta name="twitter:description" content="Native Rust + GTK4 Linux desktop app for DPI bypass (Zapret/ByeDPI), DoH/DoT, AdBlock, WireGuard, OpenVPN, and sing-box.">
+  <meta name="twitter:image" content="https://xopess.github.io/spodpi/spodpi-icon.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Spodpi",
+    "alternateName": ["Spodpi Linux", "Spodpi DPI"],
+    "applicationCategory": "NetworkingApplication",
+    "operatingSystem": "Linux (Debian, Ubuntu, Arch Linux, CachyOS, Fedora, NixOS)",
+    "softwareVersion": "2.0.1",
+    "license": "https://github.com/xopess/spodpi/blob/main/LICENSE",
+    "url": "https://xopess.github.io/spodpi/",
+    "downloadUrl": "https://github.com/xopess/spodpi/releases/latest",
+    "codeRepository": "https://github.com/xopess/spodpi",
+    "description": "Linux için GTK4/Libadwaita arayüzlü açık kaynaklı DPI aşımı (Zapret & ByeDPI), şifreli DNS (DoH/DoT), yerel AdBlock, WireGuard, OpenVPN ve sing-box (VLESS/Trojan/Hysteria2/Shadowsocks) masaüstü uygulaması.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #070912;
+      --surface: rgba(255, 255, 255, 0.055);
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f3f5fa;
+      --muted: rgba(232, 236, 255, 0.68);
+      --accent: #7c3aed;
+      --cyan: #22d3ee;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(ellipse at 54% 0%, rgba(126, 34, 206, 0.42) 0%, rgba(30, 58, 138, 0.24) 36%, rgba(7, 9, 18, 0) 68%),
+        var(--bg);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 64px 24px 80px;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 52px;
+    }
+    .wordmark {
+      width: 213px;
+      height: 66px;
+      display: block;
+      margin: 0 auto 14px;
+    }
+    .version {
+      display: inline-block;
+      font-size: 13px;
+      font-weight: 600;
+      color: rgba(235, 238, 255, 0.8);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 14px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(24px, 4vw, 34px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0 0 14px;
+    }
+    .lead {
+      max-width: 680px;
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .actions {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-block;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+      padding: 11px 22px;
+      border-radius: 999px;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      color: #ffffff;
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    }
+    .btn-ghost {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border);
+    }
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-bottom: 40px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px 22px;
+    }
+    .card h2 {
+      font-size: 16px;
+      margin: 0 0 8px;
+      color: #ffffff;
+    }
+    .card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .section-title {
+      font-size: 20px;
+      margin: 36px 0 14px;
+    }
+    pre {
+      background: rgba(0, 0, 0, 0.45);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-size: 13px;
+      color: #dbeafe;
+    }
+    footer {
+      margin-top: 52px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    footer a {
+      color: #a5b4fc;
+      text-decoration: none;
+    }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <img class="wordmark" src="spodpi-wordmark.png" alt="Spodpi" width="213" height="66">
+      <div class="version">v2.0.1 · Açık Kaynak · MIT Lisansı</div>
+      <h1>Linux için DPI Aşımı, Şifreli DNS, AdBlock ve Hibrit VPN</h1>
+      <p class="lead">
+        Spodpi; Zapret (nfqws), ByeDPI (ciadpi), DoH/DoT şifreli DNS, yerel AdBlock, WireGuard, OpenVPN ve 3. nesil sing-box (VLESS, Trojan, Hysteria2, Shadowsocks) araçlarını tek bir GTK4 / Libadwaita masaüstü arayüzünde birleştiren, telemetrisiz Linux uygulamasıdır.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://github.com/xopess/spodpi/releases/latest">Son Sürümü İndir (v2.0.1)</a>
+        <a class="btn btn-ghost" href="https://github.com/xopess/spodpi">GitHub Deposu</a>
+      </div>
+    </header>
+
+    <section class="grid" aria-label="Özellikler">
+      <article class="card">
+        <h2>DPI Aşımı (Zapret &amp; ByeDPI)</h2>
+        <p>ISS'ye özel 14–15 DPI aşma stratejisi, QUIC/HTTP3 denetimi, Discord/WebRTC ses UDP desteği ve tek tıkla en uygun stratejiyi bulan Auto-Pilot.</p>
+      </article>
+      <article class="card">
+        <h2>Hibrit VPN &amp; Bölünmüş Tünelleme</h2>
+        <p>DPI aşımı açıkken yalnızca seçtiğin siteleri, bölünmüş tünelleme listesini veya cgroup2 uygulamalarını WireGuard/OpenVPN tünelinden geçir.</p>
+      </article>
+      <article class="card">
+        <h2>3. Nesil Protokoller (sing-box)</h2>
+        <p>VLESS, Trojan, Hysteria2 ve Shadowsocks desteği, abonelik linki ile otomatik en hızlı sunucu seçimi, proxy veya tam sistem TUN modu.</p>
+      </article>
+      <article class="card">
+        <h2>Şifreli DNS &amp; Yerel AdBlock</h2>
+        <p>systemd-resolved üzerinden DoH/DoT, kategori tabanlı AdBlock (OISD, StevenBlack, HaGeZi, AdGuard DNS, Türk Filtresi), canlı DNS sorgu geçmişi ve özel kayıtlar.</p>
+      </article>
+      <article class="card">
+        <h2>Sızıntı Koruması &amp; Güvenlik</h2>
+        <p>Kill Switch, VPN açıkken IPv6 engelleme, kopma bekçisi (Watchdog), OpenVPN Failover, Türkiye siteleri için VPN hariç tutma ve gizlilik puanı.</p>
+      </article>
+      <article class="card">
+        <h2>Masaüstü, CLI ve Otomasyon</h2>
+        <p>Sistem tepsisi, dahili hız testi, MTU bulucu, LAN/HTTP/PAC proxy paylaşımı (QR kod), Wi-Fi/süreç/saat kuralları, Waybar ve <code>spodpi</code> CLI.</p>
+      </article>
+    </section>
+
+    <section>
+      <h2 class="section-title">Hızlı Kurulum</h2>
+      <pre><code># Debian / Ubuntu
+sudo apt install ./spodpi_2.0.1-1_amd64.deb
+
+# Arch Linux / CachyOS (kaynaktan)
+git clone --branch v2.0.1 https://github.com/xopess/spodpi.git
+cd spodpi &amp;&amp; cargo build --locked --release --workspace
+sudo sh packaging/install.sh install</code></pre>
+    </section>
+
+    <section lang="en">
+      <h2 class="section-title">About Spodpi (English)</h2>
+      <div class="card">
+        <p>
+          <strong>Spodpi</strong> is an open-source Linux desktop and CLI application written in Rust with GTK4 and Libadwaita. It provides a unified graphical interface for DPI bypass (Zapret <code>nfqws</code> and ByeDPI <code>ciadpi</code>), split-domain or system-wide encrypted DNS (DoH/DoT) with local DNS AdBlock, multi-profile WireGuard and OpenVPN tunnels, Hybrid DPI+VPN routing, and 3rd-generation <code>sing-box</code> protocols (VLESS, Trojan, Hysteria2, Shadowsocks). Packages are available for Debian/Ubuntu (<code>.deb</code>), Arch Linux (<code>PKGBUILD</code>), Fedora (<code>.rpm</code>), NixOS (<code>flake.nix</code>), and Linux AppImage with Ed25519 signed updates.
+        </p>
+      </div>
+    </section>
+
+    <footer>
+      <span>Spodpi · Linux DPI &amp; VPN Masaüstü Uygulaması</span>
+      <span>
+        <a href="https://github.com/xopess/spodpi">GitHub</a> ·
+        <a href="https://github.com/xopess/spodpi/releases">Sürümler</a> ·
+        <a href="llms.txt">llms.txt</a> ·
+        <a href="https://github.com/xopess/spodpi/blob/main/LICENSE">MIT Lisansı</a>
+      </span>
+    </footer>
+  </main>
+</body>
+</html>

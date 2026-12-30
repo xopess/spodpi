@@ -1,0 +1,23 @@
+# Spodpi
+
+> Open-source Linux desktop application (GTK4 / Libadwaita, Rust) for DPI bypass, encrypted DNS (DoH/DoT), local DNS AdBlock, and split-tunnel / hybrid VPN routing.
+
+- Repository: https://github.com/xopess/spodpi
+- Website: https://xopess.github.io/spodpi/
+- Latest Release: https://github.com/xopess/spodpi/releases/latest
+- License: MIT
+- Platform: Linux (x86_64) — Debian, Ubuntu, Arch Linux, CachyOS, Fedora, NixOS, AppImage
+- Language: Rust (GTK4 + Libadwaita GUI, privileged systemd D-Bus daemon with Polkit authorization)
+
+## What is Spodpi?
+
+Spodpi is a native Linux GUI and CLI networking tool (often used as a modern Linux alternative to GoodbyeDPI / Zapret CLI setups). It combines DPI circumvention, encrypted DNS, DNS-level AdBlock, and multi-protocol VPN routing in a single interface without telemetry.
+
+## Core Features
+
+- **DPI Bypass (Zapret / nfqws & ByeDPI / ciadpi):** ISP-specific DPI circumvention profiles (14–15 strategies), QUIC/HTTP3 handling, Discord/WebRTC UDP voice support, and automatic strategy discovery (Auto-Pilot).
+- **Hybrid VPN Mode:** Run DPI bypass alongside WireGuard or OpenVPN so selected domains, split-tunneling services, or cgroup2-attached apps route through VPN while remaining traffic uses DPI bypass.
+- **VPN & 3rd-Gen Protocols:** Multi-profile WireGuard (`.conf` / QR code), OpenVPN (`.ovpn`), and `sing-box` (VLESS, Trojan, Hysteria2, Shadowsocks) with subscription support, Smart Connect, Kill Switch, IPv6 leak protection, Watchdog auto-reconnect, Failover, and VPN bypass lists.
+- **Encrypted DNS & AdBlock:** System-wide or split-domain DoH/DoT via `systemd-resolved` (Cloudflare, Quad9, Google, AdGuard, or custom DoH/DoT servers), local DNS AdBlock (OISD, StevenBlack, HaGeZi, AdGuard DNS, Turkish Filter), live DNS query log, and custom local DNS records.
+- **Desktop & CLI:** System tray menu, speedtest, MTU finder, privacy health score, LAN/HTTP/PAC proxy sharing with QR codes, Wi-Fi/process/schedule automation rules, encrypted settings backup, Waybar integration, and `spodpi` CLI (`up`, `down`, `toggle`, `mode`, `status`, `test`, `ping`).
+- **Signed Updates:** Ed25519 + SHA-256 verified GitHub Releases with package-manager detection (AppImage, `.deb`, Arch/Pacman, Fedora/RPM, NixOS).
